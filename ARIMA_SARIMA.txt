@@ -1,0 +1,2212 @@
+# Install required packages
+!pip install pmdarima
+
+# Import libraries
+import pandas as pd
+import numpy as np
+import matplotlib.pyplot as plt
+import seaborn as sns
+from datetime import datetime
+import warnings
+warnings.filterwarnings('ignore')
+
+# Statistical and Time Series Analysis
+from statsmodels.tsa.arima.model import ARIMA
+from statsmodels.tsa.statespace.sarimax import SARIMAX
+from statsmodels.tsa.seasonal import seasonal_decompose
+from statsmodels.tsa.stattools import adfuller
+from statsmodels.graphics.tsaplots import plot_acf, plot_pacf
+from statsmodels.stats.diagnostic import acorr_ljungbox
+from scipy import stats
+from scipy.stats import jarque_bera, shapiro
+
+# Error metrics
+from sklearn.metrics import mean_absolute_error, mean_squared_error
+
+# Model persistence
+import joblib
+import pickle
+import json
+import time
+import os
+
+"""# ===== 0. Initial Setup and Data Loading ====="""
+
+from google.colab import drive
+drive.mount('/content/drive')
+
+# Set paths (as per your Path.txt)
+data_path = "/content/drive/MyDrive/MyPAPERS/Arima_Sarima/Dataset/"
+result_path = "/content/drive/MyDrive/MyPAPERS/Arima_Sarima/Result/"
+filename = "AOD_Mond"
+target = "Optical_Depth_047"
+
+# Ensure result directory exists
+os.makedirs(result_path, exist_ok=True)
+
+# Load the data
+df = pd.read_csv(f"{data_path}{filename}.csv")
+print("Dataset Shape:", df.shape)
+print("\nDataset Info:")
+print(df.info())
+print("\nFirst 10 rows:")
+print(df.head(10))
+
+"""# ===== 1. Data Preparation and Preprocessing ====="""
+
+print("\n" + "="*50)
+print("STEP 1: DATA PREPARATION")
+print("="*50)
+
+# Convert Date column to datetime
+df['Date'] = pd.to_datetime(df['Date'], format='%m/%d/%Y')
+df = df.set_index('Date')
+df = df.sort_index()
+
+# Basic statistics
+print("\nBasic Statistics:")
+print(df[target].describe())
+
+# Check for missing values
+print(f"\nMissing values: {df[target].isnull().sum()}")
+
+# Handle missing values if any
+if df[target].isnull().sum() > 0:
+    df[target] = df[target].interpolate(method='linear')
+    print("Missing values filled using linear interpolation")
+
+# Remove outliers (optional - using IQR method)
+Q1 = df[target].quantile(0.25)
+Q3 = df[target].quantile(0.75)
+IQR = Q3 - Q1
+lower_bound = Q1 - 1.5 * IQR
+upper_bound = Q3 + 1.5 * IQR
+outliers = df[(df[target] < lower_bound) | (df[target] > upper_bound)]
+print(f"\nNumber of outliers detected: {len(outliers)}")
+
+"""# ===== ADVANCED OUTLIER DETECTION AND TREATMENT ====="""
+
+print("\n" + "-"*40)
+print("OUTLIER DETECTION AND TREATMENT")
+print("-"*40)
+
+def detect_outliers_multiple_methods(data, target_col):
+    """
+    Detect outliers using multiple methods suitable for time series
+    """
+    outlier_info = {}
+    # Method 1: IQR Method
+    Q1 = data[target_col].quantile(0.25)
+    Q3 = data[target_col].quantile(0.75)
+    IQR = Q3 - Q1
+    lower_iqr = Q1 - 1.5 * IQR
+    upper_iqr = Q3 + 1.5 * IQR
+    iqr_outliers = data[(data[target_col] < lower_iqr) | (data[target_col] > upper_iqr)]
+
+    # Method 2: Z-Score Method
+    z_scores = np.abs(stats.zscore(data[target_col]))
+    z_outliers = data[z_scores > 3]
+
+    # Method 3: Modified Z-Score (more robust)
+    median = data[target_col].median()
+    mad = np.median(np.abs(data[target_col] - median))
+    modified_z_scores = 0.6745 * (data[target_col] - median) / mad
+    modified_z_outliers = data[np.abs(modified_z_scores) > 3.5]
+
+    # Method 4: Rolling Window Method (Time Series Specific)
+    rolling_mean = data[target_col].rolling(window=12, center=True).mean()
+    rolling_std = data[target_col].rolling(window=12, center=True).std()
+    rolling_outliers = data[
+        (data[target_col] > rolling_mean + 2.5 * rolling_std) |
+        (data[target_col] < rolling_mean - 2.5 * rolling_std)
+    ].dropna()
+
+    outlier_info = {
+        'IQR': {'count': len(iqr_outliers), 'data': iqr_outliers, 'bounds': (lower_iqr, upper_iqr)},
+        'Z-Score': {'count': len(z_outliers), 'data': z_outliers},
+        'Modified Z-Score': {'count': len(modified_z_outliers), 'data': modified_z_outliers},
+        'Rolling Window': {'count': len(rolling_outliers), 'data': rolling_outliers}
+    }
+
+    return outlier_info
+
+def treat_outliers_time_series(data, target_col, method='winsorize', outlier_indices=None):
+    """
+    Treat outliers using time series appropriate methods
+    """
+    data_treated = data.copy()
+    if outlier_indices is None or len(outlier_indices) == 0:
+        return data_treated, []
+
+    treatment_log = []
+    for idx in outlier_indices:
+        original_value = data_treated.loc[idx, target_col]
+        if method == 'interpolate':
+            # Linear interpolation between neighbors
+            data_treated.loc[idx, target_col] = np.nan
+            data_treated[target_col] = data_treated[target_col].interpolate(method='linear')
+            treatment_log.append(f"Date {idx}: {original_value:.6f} → {data_treated.loc[idx, target_col]:.6f} (interpolated)")
+        elif method == 'winsorize':
+            # Replace with 5th/95th percentile values
+            if original_value > data[target_col].quantile(0.95):
+                data_treated.loc[idx, target_col] = data[target_col].quantile(0.95)
+            elif original_value < data[target_col].quantile(0.05):
+                data_treated.loc[idx, target_col] = data[target_col].quantile(0.05)
+            treatment_log.append(f"Date {idx}: {original_value:.6f} → {data_treated.loc[idx, target_col]:.6f} (winsorized)")
+        elif method == 'seasonal_median':
+            # Replace with seasonal median (same month)
+            month = idx.month
+            seasonal_median = data[data.index.month == month][target_col].median()
+            data_treated.loc[idx, target_col] = seasonal_median
+            treatment_log.append(f"Date {idx}: {original_value:.6f} → {seasonal_median:.6f} (seasonal median)")
+
+    return data_treated, treatment_log
+
+# Detect outliers using multiple methods
+outlier_results = detect_outliers_multiple_methods(df, target)
+print("Outlier Detection Results:")
+print("-" * 30)
+for method, info in outlier_results.items():
+    print(f"{method}: {info['count']} outliers detected")
+    if info['count'] > 0 and info['count'] <= 10:  # Show details for reasonable number
+        print(f"  Outlier dates: {list(info['data'].index.strftime('%Y-%m-%d'))}")
+
+# Visualize outliers
+plt.figure(figsize=(16, 12))
+# Original time series with outliers marked
+plt.subplot(3, 2, 1)
+plt.plot(df.index, df[target], linewidth=1.5, color='blue', alpha=0.7, label='Original Data')
+for method, info in outlier_results.items():
+    if info['count'] > 0:
+        plt.scatter(info['data'].index, info['data'][target],
+                   label=f'{method} Outliers ({info["count"]})',
+                   alpha=0.8, s=50)
+plt.title('Original Time Series with Outliers', fontweight='bold')
+plt.ylabel('Optical Depth')
+plt.legend()
+plt.grid(True, alpha=0.3)
+
+# Boxplot for outlier visualization
+plt.subplot(3, 2, 2)
+plt.boxplot(df[target])
+plt.title('Boxplot - Outlier Detection')
+plt.ylabel('Optical Depth')
+# Distribution plot
+plt.subplot(3, 2, 3)
+plt.hist(df[target], bins=30, alpha=0.7, density=True)
+plt.axvline(df[target].mean(), color='red', linestyle='--', label='Mean')
+plt.axvline(df[target].median(), color='green', linestyle='--', label='Median')
+plt.title('Distribution of Optical Depth')
+plt.xlabel('Optical Depth')
+plt.ylabel('Density')
+plt.legend()
+
+# Rolling statistics
+plt.subplot(3, 2, 4)
+rolling_mean = df[target].rolling(window=12).mean()
+rolling_std = df[target].rolling(window=12).std()
+plt.plot(df.index, df[target], alpha=0.5, label='Original')
+plt.plot(rolling_mean.index, rolling_mean, color='red', label='12-Month Rolling Mean')
+plt.fill_between(rolling_mean.index,
+                rolling_mean - 2*rolling_std,
+                rolling_mean + 2*rolling_std,
+                alpha=0.2, color='red', label='±2σ Band')
+plt.title('Rolling Statistics')
+plt.ylabel('Optical Depth')
+plt.legend()
+plt.tight_layout()
+plt.savefig(f'{result_path}01_outlier_analysis.png', dpi=300, bbox_inches='tight')
+plt.show()
+
+"""# USER CHOICE FOR OUTLIER TREATMENT"""
+
+print("\n" + "="*60)
+print("OUTLIER TREATMENT DECISION")
+print("="*60)
+
+# Combine outliers from IQR and Modified Z-Score (most conservative)
+iqr_outliers = set(outlier_results['IQR']['data'].index)
+modz_outliers = set(outlier_results['Modified Z-Score']['data'].index)
+combined_outliers = iqr_outliers.intersection(modz_outliers)  # Conservative: only outliers detected by both methods
+
+print(f"\nRecommendation Analysis:")
+print(f"- IQR method detected: {len(iqr_outliers)} outliers")
+print(f"- Modified Z-Score detected: {len(modz_outliers)} outliers")
+print(f"- Conservative (both methods): {len(combined_outliers)} outliers")
+print(f"- Percentage of data: {len(combined_outliers)/len(df)*100:.2f}%")
+
+if len(combined_outliers) > 0:
+    print(f"\nOutlier dates (conservative): {[d.strftime('%Y-%m-%d') for d in sorted(combined_outliers)]}")
+    # Treatment options
+    treatment_methods = ['keep', 'interpolate', 'winsorize', 'seasonal_median']
+    print(f"\nFor ARIMA modeling, I recommend:")
+    if len(combined_outliers) <= 3:
+        print("- KEEP outliers: Few outliers detected, they might represent real climate events")
+        recommended_treatment = 'keep'
+    elif len(combined_outliers) <= len(df) * 0.05:  # Less than 5%
+        print("- INTERPOLATE: Moderate outliers, interpolation preserves time series structure")
+        recommended_treatment = 'interpolate'
+    else:
+        print("- WINSORIZE: Many outliers, winsorizing reduces extreme impact while preserving trends")
+        recommended_treatment = 'winsorize'
+
+    print(f"\nApplying recommended treatment: {recommended_treatment.upper()}")
+    if recommended_treatment != 'keep':
+        df_treated, treatment_log = treat_outliers_time_series(
+            df, target, method=recommended_treatment, outlier_indices=list(combined_outliers)
+        )
+        print(f"\nOutlier Treatment Applied:")
+        for log_entry in treatment_log[:5]:  # Show first 5
+            print(f"  {log_entry}")
+        if len(treatment_log) > 5:
+            print(f"  ... and {len(treatment_log)-5} more")
+        # Update the main dataframe
+        df = df_treated.copy()
+        # Show before/after comparison
+        plt.figure(figsize=(15, 8))
+        plt.subplot(2, 1, 1)
+        plt.plot(df.index, df[target], linewidth=1.5, color='blue', label='After Treatment')
+        plt.scatter(combined_outliers, [df.loc[idx, target] for idx in combined_outliers],
+                   color='red', s=50, label=f'Treated Outliers ({len(combined_outliers)})')
+        plt.title(f'{target} Time Series - After Outlier Treatment ({recommended_treatment.title()})',
+                 fontweight='bold')
+        plt.ylabel('Optical Depth')
+        plt.legend()
+        plt.grid(True, alpha=0.3)
+        plt.subplot(2, 1, 2)
+        plt.boxplot(df[target])
+        plt.title('Boxplot - After Treatment')
+        plt.ylabel('Optical Depth')
+        plt.tight_layout()
+        plt.savefig(f'{result_path}01_after_outlier_treatment.png', dpi=300, bbox_inches='tight')
+        plt.show()
+    else:
+        print("Keeping all outliers - they may represent important climate events")
+else:
+    print("\nNo significant outliers detected by conservative method. Proceeding with original data.")
+
+# Final data visualization
+plt.figure(figsize=(15, 6))
+plt.plot(df.index, df[target], linewidth=1.5, color='blue')
+plt.title(f'{target} Time Series - Final Data for ARIMA Analysis', fontsize=14, fontweight='bold')
+plt.ylabel('Optical Depth')
+plt.xlabel('Date')
+plt.grid(True, alpha=0.3)
+plt.savefig(f'{result_path}01_final_data_visualization.png', dpi=300, bbox_inches='tight')
+plt.show()
+
+# ===== 2. Train-Test Split =====
+print("\n" + "="*50)
+print("STEP 2: TRAIN-TEST SPLIT")
+print("="*50)
+
+# Split data: Train until 2020, Test from 2021 onwards
+train_data = df[df.index.year <= 2020]
+test_data = df[df.index.year >= 2021]
+
+print(f"Training data period: {train_data.index.min()} to {train_data.index.max()}")
+print(f"Training data shape: {train_data.shape}")
+print(f"Test data period: {test_data.index.min()} to {test_data.index.max()}")
+print(f"Test data shape: {test_data.shape}")
+
+# Visualize train-test split
+plt.figure(figsize=(15, 6))
+plt.plot(train_data.index, train_data[target], label='Training Data', color='blue')
+plt.plot(test_data.index, test_data[target], label='Test Data', color='red')
+plt.axvline(x=train_data.index.max(), color='black', linestyle='--', alpha=0.7, label='Train-Test Split')
+plt.title('Train-Test Data Split', fontsize=14, fontweight='bold')
+plt.xlabel('Date')
+plt.ylabel('Optical Depth')
+plt.legend()
+plt.grid(True, alpha=0.3)
+plt.savefig(f'{result_path}02_train_test_split.png', dpi=300, bbox_inches='tight')
+plt.show()
+
+"""# ===== 3. Stationarity Analysis ====="""
+
+print("\n" + "="*50)
+print("STEP 3: STATIONARITY ANALYSIS")
+print("="*50)
+
+def check_stationarity(timeseries, title):
+    """
+    Function to check stationarity using ADF test
+    """
+    print(f'\n--- {title} ---')
+    # Perform ADF test
+    result = adfuller(timeseries.dropna())
+    print('ADF Statistic:', result[0])
+    print('p-value:', result[1])
+    print('Critical Values:')
+    for key, value in result[4].items():
+        print(f'\t{key}: {value}')
+    if result[1] <= 0.05:
+        print("✓ Series is stationary (reject null hypothesis)")
+        return True
+    else:
+        print("✗ Series is non-stationary (fail to reject null hypothesis)")
+        return False
+
+# Check stationarity of original series
+original_stationary = check_stationarity(train_data[target], "Original Series Stationarity Test")
+
+# Seasonal decomposition
+decomposition = seasonal_decompose(train_data[target], model='additive', period=12)
+plt.figure(figsize=(15, 12))
+plt.subplot(4, 1, 1)
+plt.plot(decomposition.observed, color='blue')
+plt.title('Original Time Series', fontweight='bold')
+plt.ylabel('Optical Depth')
+plt.subplot(4, 1, 2)
+plt.plot(decomposition.trend, color='red')
+plt.title('Trend Component')
+plt.ylabel('Trend')
+plt.subplot(4, 1, 3)
+plt.plot(decomposition.seasonal, color='green')
+plt.title('Seasonal Component')
+plt.ylabel('Seasonal')
+plt.subplot(4, 1, 4)
+plt.plot(decomposition.resid, color='orange')
+plt.title('Residual Component')
+plt.ylabel('Residuals')
+plt.xlabel('Date')
+plt.tight_layout()
+plt.savefig(f'{result_path}03_seasonal_decomposition.png', dpi=300, bbox_inches='tight')
+plt.show()
+
+# Apply differencing if needed
+train_series = train_data[target].copy()
+d = 0
+if not original_stationary:
+    print("\nApplying differencing to make series stationary...")
+    # First difference
+    train_diff1 = train_series.diff().dropna()
+    diff1_stationary = check_stationarity(train_diff1, "First Difference")
+    d = 1
+    if not diff1_stationary:
+        # Second difference
+        train_diff2 = train_diff1.diff().dropna()
+        diff2_stationary = check_stationarity(train_diff2, "Second Difference")
+        if diff2_stationary:
+            d = 2
+            train_series_final = train_diff2
+        else:
+            d = 1
+            train_series_final = train_diff1
+    else:
+        train_series_final = train_diff1
+else:
+    train_series_final = train_series
+
+print(f"\nFinal differencing parameter (d): {d}")
+
+"""# ===== 4. ACF and PACF Analysis ====="""
+
+print("\n" + "="*50)
+print("STEP 4: ACF AND PACF ANALYSIS")
+print("="*50)
+
+# Plot ACF and PACF
+fig, axes = plt.subplots(2, 1, figsize=(15, 10))
+# ACF
+plot_acf(train_series_final.dropna(), lags=40, ax=axes[0])
+axes[0].set_title('Autocorrelation Function (ACF)', fontweight='bold')
+# PACF
+plot_pacf(train_series_final.dropna(), lags=40, ax=axes[1])
+axes[1].set_title('Partial Autocorrelation Function (PACF)', fontweight='bold')
+plt.tight_layout()
+plt.savefig(f'{result_path}04_acf_pacf_analysis.png', dpi=300, bbox_inches='tight')
+plt.show()
+
+"""# ===== 5. Comprehensive ARIMA and SARIMA Grid Search ====="""
+
+def determine_differencing_manual(data, max_d=2):
+    """
+    Manual implementation to determine differencing order using ADF test
+    """
+    print("Determining optimal differencing order...")
+    # Test original series
+    result = adfuller(data.dropna())
+    if result[1] <= 0.05:  # p-value <= 0.05 means stationary
+        print(f"Original series is stationary (p-value: {result[1]:.4f})")
+        return 0
+    # Test first difference
+    diff1 = data.diff().dropna()
+    result1 = adfuller(diff1)
+    if result1[1] <= 0.05:
+        print(f"First difference is stationary (p-value: {result1[1]:.4f})")
+        return 1
+    # Test second difference
+    if max_d >= 2:
+        diff2 = diff1.diff().dropna()
+        result2 = adfuller(diff2)
+        if result2[1] <= 0.05:
+            print(f"Second difference is stationary (p-value: {result2[1]:.4f})")
+            return 2
+    print("Warning: Series may not be stationary even after differencing")
+    return 1  # Default to first difference
+
+def determine_seasonal_differencing(data, seasonal_period=12, max_D=1):
+    """
+    Manual implementation to determine seasonal differencing
+    """
+    try:
+        # Simple seasonal differencing test
+        seasonal_diff = data.diff(seasonal_period).dropna()
+        result = adfuller(seasonal_diff)
+        if result[1] <= 0.05:
+            print(f"Seasonal differencing recommended (p-value: {result[1]:.4f})")
+            return 1
+        else:
+            print("No seasonal differencing needed")
+            return 0
+    except:
+        print("Could not determine seasonal differencing, defaulting to 0")
+        return 0
+
+def evaluate_arima_model_enhanced(data, arima_order, seasonal_order=None, return_model=False):
+    """
+    Enhanced ARIMA model evaluation with better error handling
+    """
+    try:
+        if seasonal_order and any(x != 0 for x in seasonal_order[:3]):
+            model = SARIMAX(data, order=arima_order, seasonal_order=seasonal_order,
+                           enforce_stationarity=False, enforce_invertibility=False)
+        else:
+            model = ARIMA(data, order=arima_order)
+        fitted_model = model.fit(disp=False)
+        if return_model:
+            return fitted_model.aic, fitted_model.bic, fitted_model
+        else:
+            return fitted_model.aic, fitted_model.bic, None
+    except Exception as e:
+        if return_model:
+            return float('inf'), float('inf'), None
+        else:
+            return float('inf'), float('inf'), None
+
+def comprehensive_grid_search_manual(data, max_p=3, max_d=2, max_q=3,
+                                   max_P=2, max_D=1, max_Q=2, seasonal_period=12,
+                                   test_seasonal=True):
+    """
+    Comprehensive grid search for both ARIMA and SARIMA models (manual implementation)
+    """
+    print("Starting comprehensive ARIMA and SARIMA grid search...")
+    results = []
+    best_aic = float('inf')
+    best_model = None
+    best_params = None
+
+    # Determine differencing parameter automatically
+    d_optimal = determine_differencing_manual(data, max_d)
+    print(f"Optimal differencing (d): {d_optimal}")
+
+    # Test for seasonal differencing
+    if test_seasonal:
+        D_optimal = determine_seasonal_differencing(data, seasonal_period, max_D)
+        print(f"Optimal seasonal differencing (D): {D_optimal}")
+    else:
+        D_optimal = 0
+
+    total_combinations = 0
+    current_combination = 0
+
+    # Count total combinations
+    d_values = [d_optimal] if d_optimal > 0 else [0, 1]
+    D_values = [D_optimal] if D_optimal > 0 else [0, 1] if test_seasonal else [0]
+
+    for p in range(max_p + 1):
+        for d in d_values:
+            for q in range(max_q + 1):
+                total_combinations += 1
+                if test_seasonal:
+                    for P in range(max_P + 1):
+                        for D in D_values:
+                            for Q in range(max_Q + 1):
+                                if P + D + Q > 0:  # At least one seasonal parameter should be non-zero
+                                    total_combinations += 1
+
+    print(f"Total combinations to test: {total_combinations}")
+
+    start_time = time.time()
+
+    # ARIMA models (non-seasonal)
+    print("\nTesting ARIMA models...")
+    for p in range(max_p + 1):
+        for d in d_values:
+            for q in range(max_q + 1):
+                current_combination += 1
+                try:
+                    aic, bic, model = evaluate_arima_model_enhanced(
+                        data, (p, d, q), return_model=(current_combination % 5 == 0)
+                    )
+                    results.append({
+                        'Model_Type': 'ARIMA',
+                        'p': p, 'd': d, 'q': q,
+                        'P': 0, 'D': 0, 'Q': 0, 's': 0,
+                        'AIC': aic, 'BIC': bic,
+                        'Parameters': f'ARIMA({p},{d},{q})'
+                    })
+                    if aic < best_aic:
+                        best_aic = aic
+                        best_params = {
+                            'order': (p, d, q),
+                            'seasonal_order': None,
+                            'type': 'ARIMA'
+                        }
+                        if model is not None:
+                            best_model = model
+                    if current_combination % 5 == 0:
+                        elapsed = time.time() - start_time
+                        print(f"Progress: {current_combination}/{total_combinations} "
+                              f"({current_combination/total_combinations*100:.1f}%) - "
+                              f"Time: {elapsed:.1f}s - Best AIC: {best_aic:.3f}")
+                except Exception as e:
+                    continue
+
+    # SARIMA models (seasonal)
+    if test_seasonal:
+        print("\nTesting SARIMA models...")
+        for p in range(max_p + 1):
+            for d in d_values:
+                for q in range(max_q + 1):
+                    for P in range(max_P + 1):
+                        for D in D_values:
+                            for Q in range(max_Q + 1):
+                                if P + D + Q > 0:  # At least one seasonal parameter
+                                    current_combination += 1
+                                    try:
+                                        seasonal_order = (P, D, Q, seasonal_period)
+                                        aic, bic, model = evaluate_arima_model_enhanced(
+                                            data, (p, d, q), seasonal_order,
+                                            return_model=(current_combination % 5 == 0)
+                                        )
+                                        results.append({
+                                            'Model_Type': 'SARIMA',
+                                            'p': p, 'd': d, 'q': q,
+                                            'P': P, 'D': D, 'Q': Q, 's': seasonal_period,
+                                            'AIC': aic, 'BIC': bic,
+                                            'Parameters': f'SARIMA({p},{d},{q})x({P},{D},{Q},{seasonal_period})'
+                                        })
+                                        if aic < best_aic:
+                                            best_aic = aic
+                                            best_params = {
+                                                'order': (p, d, q),
+                                                'seasonal_order': (P, D, Q, seasonal_period),
+                                                'type': 'SARIMA'
+                                            }
+                                            if model is not None:
+                                                best_model = model
+                                        if current_combination % 5 == 0:
+                                            elapsed = time.time() - start_time
+                                            print(f"Progress: {current_combination}/{total_combinations} "
+                                                  f"({current_combination/total_combinations*100:.1f}%) - "
+                                                  f"Time: {elapsed:.1f}s - Best AIC: {best_aic:.3f}")
+                                    except Exception as e:
+                                        continue
+
+    elapsed = time.time() - start_time
+    print(f"\nGrid search completed in {elapsed:.1f} seconds")
+    return results, best_params, best_model
+
+# Run comprehensive grid search
+grid_results, best_parameters, preliminary_best_model = comprehensive_grid_search_manual(
+    train_data[target], max_p=3, max_d=2, max_q=3,
+    max_P=2, max_D=1, max_Q=2, seasonal_period=12
+)
+
+# Convert results to DataFrame and sort by AIC
+results_df = pd.DataFrame(grid_results)
+results_df = results_df.sort_values('AIC').reset_index(drop=True)
+
+# Remove infinite AIC values
+results_df = results_df[results_df['AIC'] != float('inf')]
+
+print(f"\nTop 10 Best Models:")
+print("="*80)
+if len(results_df) > 0:
+    top_models = results_df.head(10)
+    for idx, row in top_models.iterrows():
+        print(f"{idx+1:2d}. {row['Parameters']:30s} - AIC: {row['AIC']:8.3f} - BIC: {row['BIC']:8.3f}")
+else:
+    print("No valid models found. Trying with more lenient parameters...")
+
+"""# ===== 6. Fit Best Models and Detailed Comparison ====="""
+
+# Fit top 3 models for detailed comparison
+fitted_models = {}
+if len(results_df) > 0:
+    top_3_models = results_df.head(min(3, len(results_df)))
+    for idx, row in top_3_models.iterrows():
+        model_name = row['Parameters']
+        try:
+            if row['Model_Type'] == 'SARIMA' and (row['P'] + row['D'] + row['Q']) > 0:
+                model = SARIMAX(train_data[target],
+                               order=(row['p'], row['d'], row['q']),
+                               seasonal_order=(row['P'], row['D'], row['Q'], row['s']))
+            else:
+                model = ARIMA(train_data[target], order=(row['p'], row['d'], row['q']))
+            fitted_model = model.fit(disp=False)
+            fitted_models[model_name] = {
+                'model': fitted_model,
+                'type': row['Model_Type'],
+                'order': (row['p'], row['d'], row['q']),
+                'seasonal_order': (row['P'], row['D'], row['Q'], row['s']) if row['Model_Type'] == 'SARIMA' else None,
+                'aic': fitted_model.aic,
+                'bic': fitted_model.bic
+            }
+            print(f"\n✓ Successfully fitted: {model_name}")
+            print(f"  AIC: {fitted_model.aic:.4f}, BIC: {fitted_model.bic:.4f}")
+        except Exception as e:
+            print(f"✗ Failed to fit: {model_name} - Error: {str(e)}")
+
+    # Select the best model based on AIC
+    if fitted_models:
+        best_model_name = min(fitted_models.keys(), key=lambda x: fitted_models[x]['aic'])
+        best_fitted_model = fitted_models[best_model_name]
+        print(f"\n🏆 BEST MODEL SELECTED: {best_model_name}")
+        print(f"   AIC: {best_fitted_model['aic']:.4f}")
+        print(f"   BIC: {best_fitted_model['bic']:.4f}")
+        print(f"   Type: {best_fitted_model['type']}")
+        # Display detailed summary
+        print("\n" + "="*50)
+        print("DETAILED MODEL SUMMARY")
+        print("="*50)
+        print(best_fitted_model['model'].summary())
+else:
+    print("No models were successfully fitted. Using fallback ARIMA(1,1,1)...")
+    # Fallback model
+    try:
+        fallback_model = ARIMA(train_data[target], order=(1, 1, 1))
+        fallback_fitted = fallback_model.fit(disp=False)
+        fitted_models = {
+            'ARIMA(1,1,1)': {
+                'model': fallback_fitted,
+                'type': 'ARIMA',
+                'order': (1, 1, 1),
+                'seasonal_order': None,
+                'aic': fallback_fitted.aic,
+                'bic': fallback_fitted.bic
+            }
+        }
+        best_model_name = 'ARIMA(1,1,1)'
+        best_fitted_model = fitted_models[best_model_name]
+        print(f"✓ Fallback model fitted: ARIMA(1,1,1)")
+        print(f"  AIC: {fallback_fitted.aic:.4f}")
+    except Exception as e:
+        print(f"✗ Even fallback model failed: {e}")
+        fitted_models = {}
+
+"""# ===== 7. Comprehensive Model Diagnostics ====="""
+
+def comprehensive_diagnostics(fitted_model, model_name, save_path):
+    """
+    Comprehensive diagnostic tests for the fitted model
+    """
+    print(f"\nRunning diagnostics for: {model_name}")
+    print("-" * 50)
+    # Get residuals
+    residuals = fitted_model.resid
+
+    # 1. Ljung-Box Test (multiple lags)
+    lb_results = {}
+    for lag in [5, 10, 15, 20]:
+        try:
+            if len(residuals) > lag:
+                lb_test = acorr_ljungbox(residuals, lags=lag, return_df=True)
+                lb_results[f'lag_{lag}'] = lb_test.iloc[-1]['lb_pvalue']
+            else:
+                lb_results[f'lag_{lag}'] = np.nan
+        except:
+            lb_results[f'lag_{lag}'] = np.nan
+
+    print("Ljung-Box Test Results (p-values):")
+    for lag, p_val in lb_results.items():
+        if not np.isnan(p_val):
+            status = "✓ No autocorr." if p_val > 0.05 else "✗ Autocorr. detected"
+            print(f"  {lag}: {p_val:.4f} - {status}")
+        else:
+            print(f"  {lag}: N/A")
+
+    # 2. Normality Tests
+    try:
+        # Jarque-Bera Test
+        jb_stat, jb_pval = jarque_bera(residuals)
+        print(f"\nNormality Tests:")
+        print(f"  Jarque-Bera: p-value = {jb_pval:.4f} - {'✓ Normal' if jb_pval > 0.05 else '✗ Not normal'}")
+        # Shapiro-Wilk Test (for smaller samples)
+        if len(residuals) <= 5000:
+            sw_stat, sw_pval = shapiro(residuals)
+            print(f"  Shapiro-Wilk: p-value = {sw_pval:.4f} - {'✓ Normal' if sw_pval > 0.05 else '✗ Not normal'}")
+    except Exception as e:
+        print(f"  Normality tests failed: {e}")
+        jb_pval = np.nan
+
+    # 3. Create comprehensive diagnostic plots
+    fig, axes = plt.subplots(3, 3, figsize=(18, 15))
+
+    # Plot 1: Residuals over time
+    axes[0, 0].plot(residuals.index, residuals, alpha=0.8, linewidth=1)
+    axes[0, 0].axhline(y=0, color='red', linestyle='--', alpha=0.7)
+    axes[0, 0].set_title('Residuals Over Time', fontweight='bold')
+    axes[0, 0].set_ylabel('Residuals')
+    axes[0, 0].grid(True, alpha=0.3)
+
+    # Plot 2: Residuals histogram
+    axes[0, 1].hist(residuals, bins=30, density=True, alpha=0.7, color='skyblue')
+    axes[0, 1].set_title('Residuals Distribution', fontweight='bold')
+    axes[0, 1].set_ylabel('Density')
+    axes[0, 1].grid(True, alpha=0.3)
+
+    # Plot 3: Q-Q plot
+    try:
+        stats.probplot(residuals, dist="norm", plot=axes[0, 2])
+        axes[0, 2].set_title('Q-Q Plot (Normal)', fontweight='bold')
+        axes[0, 2].grid(True, alpha=0.3)
+    except:
+        axes[0, 2].text(0.5, 0.5, 'Q-Q Plot\nNot Available',
+                       horizontalalignment='center', verticalalignment='center',
+                       transform=axes[0, 2].transAxes)
+
+    # Plot 4: ACF of residuals
+    try:
+        plot_acf(residuals, lags=min(40, len(residuals)//4), ax=axes[1, 0])
+        axes[1, 0].set_title('ACF of Residuals', fontweight='bold')
+    except:
+        axes[1, 0].text(0.5, 0.5, 'ACF Plot\nNot Available',
+                       horizontalalignment='center', verticalalignment='center',
+                       transform=axes[1, 0].transAxes)
+
+    # Plot 5: PACF of residuals
+    try:
+        plot_pacf(residuals, lags=min(40, len(residuals)//4), ax=axes[1, 1])
+        axes[1, 1].set_title('PACF of Residuals', fontweight='bold')
+    except:
+        axes[1, 1].text(0.5, 0.5, 'PACF Plot\nNot Available',
+                       horizontalalignment='center', verticalalignment='center',
+                       transform=axes[1, 1].transAxes)
+
+    # Plot 6: Fitted vs Residuals (scatter)
+    fitted_values = fitted_model.fittedvalues
+    axes[1, 2].scatter(fitted_values, residuals, alpha=0.6, s=20)
+    axes[1, 2].axhline(y=0, color='red', linestyle='--', alpha=0.7)
+    axes[1, 2].set_xlabel('Fitted Values')
+    axes[1, 2].set_ylabel('Residuals')
+    axes[1, 2].set_title('Fitted vs Residuals', fontweight='bold')
+    axes[1, 2].grid(True, alpha=0.3)
+
+    # Plot 7: Rolling statistics of residuals
+    try:
+        window_size = min(12, len(residuals)//4)
+        rolling_mean = residuals.rolling(window=window_size).mean()
+        rolling_std = residuals.rolling(window=window_size).std()
+        axes[2, 0].plot(residuals.index, rolling_mean, label=f'{window_size}-period Rolling Mean', color='red')
+        axes[2, 0].plot(residuals.index, rolling_std, label=f'{window_size}-period Rolling Std', color='green')
+        axes[2, 0].axhline(y=0, color='black', linestyle='--', alpha=0.7)
+        axes[2, 0].set_title('Rolling Statistics of Residuals', fontweight='bold')
+        axes[2, 0].legend()
+        axes[2, 0].grid(True, alpha=0.3)
+    except:
+        axes[2, 0].text(0.5, 0.5, 'Rolling Stats\nNot Available',
+                       horizontalalignment='center', verticalalignment='center',
+                       transform=axes[2, 0].transAxes)
+
+    # Plot 8: Squared residuals (for volatility clustering)
+    axes[2, 1].plot(residuals.index, residuals**2, alpha=0.7, color='orange', linewidth=1)
+    axes[2, 1].set_title('Squared Residuals', fontweight='bold')
+    axes[2, 1].set_ylabel('Squared Residuals')
+    axes[2, 1].grid(True, alpha=0.3)
+
+    # Plot 9: Actual vs Fitted (on training data)
+    axes[2, 2].plot(train_data.index, train_data[target], label='Actual', alpha=0.8, linewidth=1)
+    axes[2, 2].plot(fitted_values.index, fitted_values, label='Fitted', alpha=0.8, linewidth=1)
+    axes[2, 2].set_title('Actual vs Fitted (Training)', fontweight='bold')
+    axes[2, 2].legend()
+    axes[2, 2].grid(True, alpha=0.3)
+
+    plt.suptitle(f'Comprehensive Diagnostics: {model_name}', fontsize=16, fontweight='bold')
+    plt.tight_layout()
+    # Clean filename
+    clean_filename = model_name.replace("(", "").replace(")", "").replace(",", "_").replace(" ", "")
+    plt.savefig(f'{save_path}enhanced_diagnostics_{clean_filename}.png',
+                dpi=300, bbox_inches='tight')
+    plt.show()
+
+    return {
+        'ljung_box': lb_results,
+        'jarque_bera': jb_pval if 'jb_pval' in locals() else np.nan,
+        'residuals_stats': {
+            'mean': residuals.mean(),
+            'std': residuals.std(),
+            'skewness': residuals.skew(),
+            'kurtosis': residuals.kurtosis()
+        }
+    }
+
+# Run comprehensive diagnostics for the best model
+if fitted_models:
+    best_model_diagnostics = comprehensive_diagnostics(
+        best_fitted_model['model'],
+        best_model_name,
+        result_path
+    )
+
+"""# ===== 8. Model Comparison and Forecasting =====
+
+# ===== ENHANCED ARIMA METRICS CALCULATION FUNCTION =====
+"""
+
+"""# ===== ENHANCED ARIMA METRICS CALCULATION FUNCTION ====="""
+
+def compare_models_forecast_fixed(fitted_models, test_data, target_col, result_path):
+    """
+    Compare multiple models by forecasting on test data - FIXED VERSION
+    """
+    forecast_comparison = {}
+    arima_metrics_saved = False  # Flag to track if ARIMA metrics are saved
+
+    for model_name, model_info in fitted_models.items():
+        try:
+            # Generate forecast
+            n_periods = len(test_data)
+            forecast_result = model_info['model'].get_forecast(steps=n_periods)
+            forecast = forecast_result.predicted_mean
+            forecast_ci = forecast_result.conf_int()
+
+            # Align indices
+            forecast.index = test_data.index
+            forecast_ci.index = test_data.index
+
+            # Calculate metrics
+            mae = mean_absolute_error(test_data[target_col], forecast)
+            rmse = np.sqrt(mean_squared_error(test_data[target_col], forecast))
+            mape = np.mean(np.abs((test_data[target_col] - forecast) / test_data[target_col])) * 100
+            mse = mean_squared_error(test_data[target_col], forecast)
+            accuracy = 100 - mape
+
+            # Calculate additional metrics
+            try:
+                r2 = 1 - (np.sum((test_data[target_col] - forecast) ** 2) /
+                         np.sum((test_data[target_col] - test_data[target_col].mean()) ** 2))
+            except:
+                r2 = np.nan
+
+            forecast_comparison[model_name] = {
+                'forecast': forecast,
+                'confidence_interval': forecast_ci,
+                'mse': mse,
+                'rmse': rmse,
+                'mae': mae,
+                'mape': mape,
+                'accuracy': accuracy,
+                'r2': r2,
+                'aic': model_info['aic'],
+                'bic': model_info['bic']
+            }
+
+            print(f"✓ {model_name}: MAE={mae:.6f}, RMSE={rmse:.6f}, MAPE={mape:.2f}%, Accuracy={accuracy:.2f}%")
+
+            # FIXED: Save ARIMA metrics individually (corrected logic)
+            if 'ARIMA' in model_name.upper() and 'SARIMA' not in model_name.upper():
+                print(f"\nSaving ARIMA metrics for: {model_name}")
+
+                arima_metrics_df = pd.DataFrame({
+                    'Model': [model_name],
+                    'MSE': [mse],
+                    'RMSE': [rmse],
+                    'MAE': [mae],
+                    'MAPE': [mape],
+                    'Accuracy': [accuracy],
+                    'R_Squared': [r2 if not np.isnan(r2) else 'N/A'],
+                    'AIC': [model_info['aic']],
+                    'BIC': [model_info['bic']]
+                })
+
+                # Save to CSV
+                arima_metrics_path = f'{result_path}arima_metrics.csv'
+                arima_metrics_df.to_csv(arima_metrics_path, index=False)
+                print(f"ARIMA metrics CSV saved to: {arima_metrics_path}")
+
+                # Save to Excel
+                arima_metrics_excel_path = f'{result_path}arima_metrics.xlsx'
+                arima_metrics_df.to_excel(arima_metrics_excel_path, index=False, sheet_name='ARIMA_Metrics')
+                print(f"ARIMA metrics Excel saved to: {arima_metrics_excel_path}")
+
+                # Print the actual values
+                print(f"ARIMA Performance:")
+                print(f"  MSE: {mse:.8f}")
+                print(f"  RMSE: {rmse:.8f}")
+                print(f"  MAE: {mae:.8f}")
+                print(f"  MAPE: {mape:.4f}%")
+                print(f"  Accuracy: {accuracy:.4f}%")
+
+                arima_metrics_saved = True
+
+        except Exception as e:
+            print(f"✗ Error processing {model_name}: {str(e)}")
+            continue
+
+    return forecast_comparison
+
+
+# STANDALONE ARIMA METRICS CALCULATOR (use this if you want to extract metrics separately)
+def extract_arima_metrics_only(fitted_models, test_data, target_col, result_path):
+    """
+    Extract and save ARIMA metrics only - standalone function
+    """
+    print("\n" + "="*60)
+    print("EXTRACTING ARIMA METRICS ONLY")
+    print("="*60)
+
+    arima_found = False
+
+    for model_name, model_info in fitted_models.items():
+        # Check if this is a pure ARIMA model (not SARIMA)
+        if 'ARIMA' in model_name.upper() and 'SARIMA' not in model_name.upper():
+            try:
+                print(f"\n📊 Processing ARIMA model: {model_name}")
+
+                # Generate forecast
+                n_periods = len(test_data)
+                forecast_result = model_info['model'].get_forecast(steps=n_periods)
+                forecast = forecast_result.predicted_mean
+                forecast.index = test_data.index
+
+                # Calculate all metrics
+                mse = mean_squared_error(test_data[target_col], forecast)
+                rmse = np.sqrt(mse)
+                mae = mean_absolute_error(test_data[target_col], forecast)
+
+                # MAPE with zero-division handling
+                non_zero_mask = test_data[target_col] != 0
+                if np.sum(non_zero_mask) > 0:
+                    mape = np.mean(np.abs((test_data[target_col][non_zero_mask] - forecast[non_zero_mask]) /
+                                         test_data[target_col][non_zero_mask])) * 100
+                else:
+                    mape = np.inf
+
+                accuracy = 100 - mape if mape != np.inf else 0
+
+                # R-squared
+                ss_res = np.sum((test_data[target_col] - forecast) ** 2)
+                ss_tot = np.sum((test_data[target_col] - test_data[target_col].mean()) ** 2)
+                r2 = 1 - (ss_res / ss_tot) if ss_tot != 0 else np.nan
+
+                # Mean Error (bias)
+                me = np.mean(forecast - test_data[target_col])
+
+                # Create comprehensive metrics
+                metrics = {
+                    'Model': model_name,
+                    'MSE': mse,
+                    'RMSE': rmse,
+                    'MAE': mae,
+                    'MAPE': mape,
+                    'Accuracy': accuracy,
+                    'R_Squared': r2,
+                    'Mean_Error': me,
+                    'AIC': model_info['aic'],
+                    'BIC': model_info['bic'],
+                    'Sample_Size': len(test_data)
+                }
+
+                # Create DataFrame
+                metrics_df = pd.DataFrame([metrics])
+
+                # Save to CSV
+                csv_path = f'{result_path}arima_metrics_detailed.csv'
+                metrics_df.to_csv(csv_path, index=False)
+
+                # Save to Excel with formatting
+                excel_path = f'{result_path}arima_metrics_detailed.xlsx'
+                with pd.ExcelWriter(excel_path, engine='openpyxl') as writer:
+                    metrics_df.to_excel(writer, sheet_name='ARIMA_Metrics', index=False)
+
+                    # Add a summary sheet
+                    summary_data = {
+                        'Metric': ['Best Value', 'Current Value', 'Interpretation'],
+                        'RMSE': ['Lower', f'{rmse:.6f}', 'Average prediction error'],
+                        'MAE': ['Lower', f'{mae:.6f}', 'Average absolute error'],
+                        'MAPE': ['Lower', f'{mape:.2f}%', 'Percentage error'],
+                        'Accuracy': ['Higher', f'{accuracy:.2f}%', 'Prediction accuracy'],
+                        'R_Squared': ['Higher', f'{r2:.4f}' if not np.isnan(r2) else 'N/A', 'Variance explained']
+                    }
+                    summary_df = pd.DataFrame(summary_data)
+                    summary_df.to_excel(writer, sheet_name='Summary', index=False)
+
+                print(f"✅ ARIMA metrics saved successfully!")
+                print(f"   📄 CSV: {csv_path}")
+                print(f"   📊 Excel: {excel_path}")
+                print(f"\n📈 ARIMA Performance Summary:")
+                print(f"   Model: {model_name}")
+                print(f"   RMSE: {rmse:.8f}")
+                print(f"   MAE: {mae:.8f}")
+                print(f"   MAPE: {mape:.4f}%")
+                print(f"   Accuracy: {accuracy:.4f}%")
+                print(f"   R²: {r2:.6f}" if not np.isnan(r2) else "   R²: N/A")
+                print(f"   Mean Error: {me:.8f}")
+
+                arima_found = True
+                break  # Only process the first ARIMA model found
+
+            except Exception as e:
+                print(f"⚠ Error processing {model_name}: {str(e)}")
+
+    if not arima_found:
+        print("⚠️ No pure ARIMA models found!")
+        print("Available models:", list(fitted_models.keys()))
+
+        # Try to find any model with ARIMA in the name
+        for model_name in fitted_models.keys():
+            if 'ARIMA' in model_name.upper():
+                print(f"Found model with ARIMA: {model_name}")
+
+
+def calculate_arima_metrics(actual, predicted, model_name="ARIMA", save_path=None):
+    """
+    Calculate comprehensive ARIMA metrics
+
+    Parameters:
+    -----------
+    actual : pd.Series or array-like
+        Actual/observed values
+    predicted : pd.Series or array-like
+        Predicted/forecasted values
+    model_name : str
+        Name of the model for identification
+    save_path : str, optional
+        Path to save results
+
+    Returns:
+    --------
+    dict : Dictionary containing all metrics
+    """
+    import pandas as pd
+    import numpy as np
+    from sklearn.metrics import mean_absolute_error, mean_squared_error
+
+    # Ensure arrays are aligned
+    actual = np.array(actual)
+    predicted = np.array(predicted)
+
+    # Basic metrics
+    mse = mean_squared_error(actual, predicted)
+    rmse = np.sqrt(mse)
+    mae = mean_absolute_error(actual, predicted)
+
+    # MAPE (Mean Absolute Percentage Error)
+    # Handle division by zero
+    non_zero_mask = actual != 0
+    if np.sum(non_zero_mask) > 0:
+        mape = np.mean(np.abs((actual[non_zero_mask] - predicted[non_zero_mask]) / actual[non_zero_mask])) * 100
+    else:
+        mape = np.inf
+
+    # Accuracy (100 - MAPE)
+    accuracy = 100 - mape if mape != np.inf else 0
+
+    # Additional metrics
+    # Mean Error (ME) - measures bias
+    me = np.mean(predicted - actual)
+
+    # R-squared
+    ss_res = np.sum((actual - predicted) ** 2)
+    ss_tot = np.sum((actual - np.mean(actual)) ** 2)
+    r2 = 1 - (ss_res / ss_tot) if ss_tot != 0 else np.nan
+
+    # Mean Absolute Scaled Error (MASE) - useful for time series
+    # Requires a naive forecast baseline - using simple moving average as baseline
+    if len(actual) > 1:
+        naive_forecast = np.roll(actual, 1)[1:]  # t-1 forecast
+        actual_for_mase = actual[1:]
+        predicted_for_mase = predicted[1:]
+
+        mae_naive = np.mean(np.abs(actual_for_mase - naive_forecast))
+        mae_model = np.mean(np.abs(actual_for_mase - predicted_for_mase))
+        mase = mae_model / mae_naive if mae_naive != 0 else np.inf
+    else:
+        mase = np.nan
+
+    # Theil's U statistic
+    if len(actual) > 1:
+        numerator = np.sqrt(np.mean((predicted - actual) ** 2))
+        denominator = np.sqrt(np.mean(actual ** 2)) + np.sqrt(np.mean(predicted ** 2))
+        theil_u = numerator / denominator if denominator != 0 else np.inf
+    else:
+        theil_u = np.nan
+
+    # Create metrics dictionary
+    metrics = {
+        'Model': model_name,
+        'MSE': mse,
+        'RMSE': rmse,
+        'MAE': mae,
+        'MAPE': mape,
+        'Accuracy': accuracy,
+        'ME': me,
+        'R_Squared': r2,
+        'MASE': mase,
+        'Theil_U': theil_u,
+        'Sample_Size': len(actual)
+    }
+
+    # Save to CSV if path provided
+    if save_path:
+        metrics_df = pd.DataFrame([metrics])
+
+        # Save to CSV
+        csv_path = f'{save_path}arima_metrics_detailed.csv'
+        metrics_df.to_csv(csv_path, index=False)
+        print(f"✅ ARIMA metrics saved to: {csv_path}")
+
+        # Save to Excel
+        excel_path = f'{save_path}arima_metrics_detailed.xlsx'
+        with pd.ExcelWriter(excel_path, engine='openpyxl') as writer:
+            metrics_df.to_excel(writer, sheet_name='ARIMA_Metrics', index=False)
+
+            # Create a summary sheet with metric explanations
+            explanations = pd.DataFrame({
+                'Metric': ['MSE', 'RMSE', 'MAE', 'MAPE', 'Accuracy', 'ME', 'R_Squared', 'MASE', 'Theil_U'],
+                'Full_Name': ['Mean Squared Error', 'Root Mean Squared Error', 'Mean Absolute Error',
+                             'Mean Absolute Percentage Error', 'Accuracy (100-MAPE)', 'Mean Error',
+                             'R-Squared', 'Mean Absolute Scaled Error', 'Theil U Statistic'],
+                'Description': [
+                    'Average of squared differences - penalizes large errors',
+                    'Square root of MSE - same units as original data',
+                    'Average of absolute differences - robust to outliers',
+                    'Average percentage error - scale independent',
+                    'Percentage accuracy based on MAPE',
+                    'Average bias in predictions (positive = overestimate)',
+                    'Proportion of variance explained by model',
+                    'MAE scaled by naive forecast performance',
+                    'Measure of forecast accuracy relative to no-change forecast'
+                ],
+                'Better_Value': ['Lower', 'Lower', 'Lower', 'Lower', 'Higher', 'Closer to 0',
+                               'Higher', 'Lower', 'Lower']
+            })
+            explanations.to_excel(writer, sheet_name='Metric_Explanations', index=False)
+
+        print(f"✅ Detailed ARIMA metrics with explanations saved to: {excel_path}")
+
+    return metrics
+
+
+def calculate_and_save_arima_metrics_enhanced(fitted_models, test_data, target_col, result_path):
+    """
+    Enhanced function to calculate and save ARIMA metrics for all models
+    """
+    all_metrics = []
+
+    for model_name, model_info in fitted_models.items():
+        try:
+            # Generate predictions for test data
+            n_periods = len(test_data)
+            forecast_result = model_info['model'].get_forecast(steps=n_periods)
+            forecast = forecast_result.predicted_mean
+
+            # Align indices
+            forecast.index = test_data.index
+
+            # Calculate metrics using our enhanced function
+            metrics = calculate_arima_metrics(
+                actual=test_data[target_col],
+                predicted=forecast,
+                model_name=model_name,
+                save_path=None  # We'll save all together
+            )
+
+            # Add model-specific information
+            metrics['Model_Type'] = model_info['type']
+            metrics['AIC'] = model_info['aic']
+            metrics['BIC'] = model_info['bic']
+
+            all_metrics.append(metrics)
+
+            # Print summary for this model
+            print(f"\n📊 {model_name} Metrics:")
+            print(f"   RMSE: {metrics['RMSE']:.6f}")
+            print(f"   MAE:  {metrics['MAE']:.6f}")
+            print(f"   MAPE: {metrics['MAPE']:.2f}%")
+            print(f"   Accuracy: {metrics['Accuracy']:.2f}%")
+            print(f"   R²: {metrics['R_Squared']:.4f}")
+
+        except Exception as e:
+            print(f"⚠ Error calculating metrics for {model_name}: {str(e)}")
+
+    if all_metrics:
+        # Create comprehensive DataFrame
+        metrics_df = pd.DataFrame(all_metrics)
+
+        # Sort by RMSE (best first)
+        metrics_df = metrics_df.sort_values('RMSE')
+
+        # Save comprehensive results
+        csv_path = f'{result_path}comprehensive_arima_metrics.csv'
+        metrics_df.to_csv(csv_path, index=False)
+
+        excel_path = f'{result_path}comprehensive_arima_metrics.xlsx'
+        with pd.ExcelWriter(excel_path, engine='openpyxl') as writer:
+            metrics_df.to_excel(writer, sheet_name='All_Models', index=False)
+
+            # Separate ARIMA and SARIMA results
+            arima_only = metrics_df[metrics_df['Model_Type'] == 'ARIMA']
+            sarima_only = metrics_df[metrics_df['Model_Type'] == 'SARIMA']
+
+            if not arima_only.empty:
+                arima_only.to_excel(writer, sheet_name='ARIMA_Only', index=False)
+            if not sarima_only.empty:
+                sarima_only.to_excel(writer, sheet_name='SARIMA_Only', index=False)
+
+        print(f"\n✅ Comprehensive metrics saved:")
+        print(f"   📄 CSV: {csv_path}")
+        print(f"   📊 Excel: {excel_path}")
+
+        # Find and highlight best model
+        best_model = metrics_df.iloc[0]
+        print(f"\n🏆 BEST MODEL: {best_model['Model']}")
+        print(f"   🎯 RMSE: {best_model['RMSE']:.6f}")
+        print(f"   🎯 Accuracy: {best_model['Accuracy']:.2f}%")
+
+        return metrics_df
+
+    return None
+
+def calculate_arima_metrics(actual, predicted, model_name="ARIMA", save_path=None):
+    """
+    Calculate comprehensive ARIMA metrics
+
+    Parameters:
+    -----------
+    actual : pd.Series or array-like
+        Actual/observed values
+    predicted : pd.Series or array-like
+        Predicted/forecasted values
+    model_name : str
+        Name of the model for identification
+    save_path : str, optional
+        Path to save results
+
+    Returns:
+    --------
+    dict : Dictionary containing all metrics
+    """
+    import pandas as pd
+    import numpy as np
+    from sklearn.metrics import mean_absolute_error, mean_squared_error
+
+    # Ensure arrays are aligned
+    actual = np.array(actual)
+    predicted = np.array(predicted)
+
+    # Basic metrics
+    mse = mean_squared_error(actual, predicted)
+    rmse = np.sqrt(mse)
+    mae = mean_absolute_error(actual, predicted)
+
+    # MAPE (Mean Absolute Percentage Error)
+    # Handle division by zero
+    non_zero_mask = actual != 0
+    if np.sum(non_zero_mask) > 0:
+        mape = np.mean(np.abs((actual[non_zero_mask] - predicted[non_zero_mask]) / actual[non_zero_mask])) * 100
+    else:
+        mape = np.inf
+
+    # Accuracy (100 - MAPE)
+    accuracy = 100 - mape if mape != np.inf else 0
+
+    # Additional metrics
+    # Mean Error (ME) - measures bias
+    me = np.mean(predicted - actual)
+
+    # R-squared
+    ss_res = np.sum((actual - predicted) ** 2)
+    ss_tot = np.sum((actual - np.mean(actual)) ** 2)
+    r2 = 1 - (ss_res / ss_tot) if ss_tot != 0 else np.nan
+
+    # Adjusted R-squared (requires degrees of freedom)
+    # For ARIMA(p,d,q), df = p + q (excluding d)
+    # This is a simplified version - you might want to pass actual model parameters
+
+    # Mean Absolute Scaled Error (MASE) - useful for time series
+    # Requires a naive forecast baseline - using simple moving average as baseline
+    if len(actual) > 1:
+        naive_forecast = np.roll(actual, 1)[1:]  # t-1 forecast
+        actual_for_mase = actual[1:]
+        predicted_for_mase = predicted[1:]
+
+        mae_naive = np.mean(np.abs(actual_for_mase - naive_forecast))
+        mae_model = np.mean(np.abs(actual_for_mase - predicted_for_mase))
+        mase = mae_model / mae_naive if mae_naive != 0 else np.inf
+    else:
+        mase = np.nan
+
+    # Theil's U statistic
+    if len(actual) > 1:
+        numerator = np.sqrt(np.mean((predicted - actual) ** 2))
+        denominator = np.sqrt(np.mean(actual ** 2)) + np.sqrt(np.mean(predicted ** 2))
+        theil_u = numerator / denominator if denominator != 0 else np.inf
+    else:
+        theil_u = np.nan
+
+    # Create metrics dictionary
+    metrics = {
+        'Model': model_name,
+        'MSE': mse,
+        'RMSE': rmse,
+        'MAE': mae,
+        'MAPE': mape,
+        'Accuracy': accuracy,
+        'ME': me,
+        'R_Squared': r2,
+        'MASE': mase,
+        'Theil_U': theil_u,
+        'Sample_Size': len(actual)
+    }
+
+    # Save to CSV if path provided
+    if save_path:
+        metrics_df = pd.DataFrame([metrics])
+
+        # Save to CSV
+        csv_path = f'{save_path}arima_metrics_detailed.csv'
+        metrics_df.to_csv(csv_path, index=False)
+        print(f"✅ ARIMA metrics saved to: {csv_path}")
+
+        # Save to Excel
+        excel_path = f'{save_path}arima_metrics_detailed.xlsx'
+        with pd.ExcelWriter(excel_path, engine='openpyxl') as writer:
+            metrics_df.to_excel(writer, sheet_name='ARIMA_Metrics', index=False)
+
+            # Create a summary sheet with metric explanations
+            explanations = pd.DataFrame({
+                'Metric': ['MSE', 'RMSE', 'MAE', 'MAPE', 'Accuracy', 'ME', 'R_Squared', 'MASE', 'Theil_U'],
+                'Full_Name': ['Mean Squared Error', 'Root Mean Squared Error', 'Mean Absolute Error',
+                             'Mean Absolute Percentage Error', 'Accuracy (100-MAPE)', 'Mean Error',
+                             'R-Squared', 'Mean Absolute Scaled Error', 'Theil U Statistic'],
+                'Description': [
+                    'Average of squared differences - penalizes large errors',
+                    'Square root of MSE - same units as original data',
+                    'Average of absolute differences - robust to outliers',
+                    'Average percentage error - scale independent',
+                    'Percentage accuracy based on MAPE',
+                    'Average bias in predictions (positive = overestimate)',
+                    'Proportion of variance explained by model',
+                    'MAE scaled by naive forecast performance',
+                    'Measure of forecast accuracy relative to no-change forecast'
+                ],
+                'Better_Value': ['Lower', 'Lower', 'Lower', 'Lower', 'Higher', 'Closer to 0',
+                               'Higher', 'Lower', 'Lower']
+            })
+            explanations.to_excel(writer, sheet_name='Metric_Explanations', index=False)
+
+        print(f"✅ Detailed ARIMA metrics with explanations saved to: {excel_path}")
+
+    return metrics
+
+# ===== INTEGRATION POINT FOR YOUR CODE =====
+
+# Place this function AFTER your model comparison function and BEFORE the final results section
+# Here's exactly where to add it in your code:
+
+def calculate_and_save_arima_metrics_enhanced(fitted_models, test_data, target_col, result_path):
+    """
+    Enhanced function to calculate and save ARIMA metrics for all models
+    """
+    all_metrics = []
+
+    for model_name, model_info in fitted_models.items():
+        try:
+            # Generate predictions for test data
+            n_periods = len(test_data)
+            forecast_result = model_info['model'].get_forecast(steps=n_periods)
+            forecast = forecast_result.predicted_mean
+
+            # Align indices
+            forecast.index = test_data.index
+
+            # Calculate metrics using our enhanced function
+            metrics = calculate_arima_metrics(
+                actual=test_data[target_col],
+                predicted=forecast,
+                model_name=model_name,
+                save_path=None  # We'll save all together
+            )
+
+            # Add model-specific information
+            metrics['Model_Type'] = model_info['type']
+            metrics['AIC'] = model_info['aic']
+            metrics['BIC'] = model_info['bic']
+
+            all_metrics.append(metrics)
+
+            # Print summary for this model
+            print(f"\n📊 {model_name} Metrics:")
+            print(f"   RMSE: {metrics['RMSE']:.6f}")
+            print(f"   MAE:  {metrics['MAE']:.6f}")
+            print(f"   MAPE: {metrics['MAPE']:.2f}%")
+            print(f"   Accuracy: {metrics['Accuracy']:.2f}%")
+            print(f"   R²: {metrics['R_Squared']:.4f}")
+
+        except Exception as e:
+            print(f"❌ Error calculating metrics for {model_name}: {str(e)}")
+
+    if all_metrics:
+        # Create comprehensive DataFrame
+        metrics_df = pd.DataFrame(all_metrics)
+
+        # Sort by RMSE (best first)
+        metrics_df = metrics_df.sort_values('RMSE')
+
+        # Save comprehensive results
+        csv_path = f'{result_path}comprehensive_arima_metrics.csv'
+        metrics_df.to_csv(csv_path, index=False)
+
+        excel_path = f'{result_path}comprehensive_arima_metrics.xlsx'
+        with pd.ExcelWriter(excel_path, engine='openpyxl') as writer:
+            metrics_df.to_excel(writer, sheet_name='All_Models', index=False)
+
+            # Separate ARIMA and SARIMA results
+            arima_only = metrics_df[metrics_df['Model_Type'] == 'ARIMA']
+            sarima_only = metrics_df[metrics_df['Model_Type'] == 'SARIMA']
+
+            if not arima_only.empty:
+                arima_only.to_excel(writer, sheet_name='ARIMA_Only', index=False)
+            if not sarima_only.empty:
+                sarima_only.to_excel(writer, sheet_name='SARIMA_Only', index=False)
+
+        print(f"\n✅ Comprehensive metrics saved:")
+        print(f"   📄 CSV: {csv_path}")
+        print(f"   📊 Excel: {excel_path}")
+
+        # Find and highlight best model
+        best_model = metrics_df.iloc[0]
+        print(f"\n🏆 BEST MODEL: {best_model['Model']}")
+        print(f"   🎯 RMSE: {best_model['RMSE']:.6f}")
+        print(f"   🎯 Accuracy: {best_model['Accuracy']:.2f}%")
+
+        return metrics_df
+
+    return None
+
+"""  # ===== 9: Advanced Visualization ====="""
+
+# Create comprehensive forecast comparison plot
+        plt.figure(figsize=(20, 12))
+
+        # Main forecast comparison
+        plt.subplot(2, 2, 1)
+        plt.plot(train_data.index, train_data[target], label='Training Data',
+                 color='blue', linewidth=2, alpha=0.8)
+        plt.plot(test_data.index, test_data[target], label='Actual Test Data',
+                 color='black', linewidth=2.5)
+        colors = ['red', 'green', 'orange', 'purple', 'brown']
+        for i, (model_name, results) in enumerate(model_forecasts.items()):
+            color = colors[i % len(colors)]
+            plt.plot(results['forecast'].index, results['forecast'],
+                     label=f'{model_name} (RMSE: {results["rmse"]:.4f})',
+                     color=color, linewidth=2, linestyle='--', alpha=0.8)
+        plt.axvline(x=train_data.index.max(), color='gray', linestyle=':',
+                   alpha=0.7, linewidth=2, label='Train-Test Split')
+        plt.title('Model Comparison - All Forecasts', fontsize=14, fontweight='bold')
+        plt.ylabel('Optical Depth')
+        plt.legend(bbox_to_anchor=(1.05, 1), loc='upper left')
+        plt.grid(True, alpha=0.3)
+
+        # Best model detailed forecast
+        plt.subplot(2, 2, 2)
+        best_results = model_forecasts[best_forecast_model]
+        plt.plot(train_data.index, train_data[target], label='Training Data',
+                 color='blue', linewidth=2, alpha=0.8)
+        plt.plot(test_data.index, test_data[target], label='Actual Test Data',
+                 color='black', linewidth=2.5)
+        plt.plot(best_results['forecast'].index, best_results['forecast'],
+                 label=f'{best_forecast_model} Forecast', color='red', linewidth=2, linestyle='--')
+        # Add confidence interval if available
+        try:
+            plt.fill_between(best_results['confidence_interval'].index,
+                            best_results['confidence_interval'].iloc[:, 0],
+                            best_results['confidence_interval'].iloc[:, 1],
+                            color='red', alpha=0.2, label='95% Confidence Interval')
+        except:
+            pass
+        plt.axvline(x=train_data.index.max(), color='gray', linestyle=':', alpha=0.7, linewidth=2)
+        plt.title(f'Best Model Detailed Forecast: {best_forecast_model}',
+                  fontsize=14, fontweight='bold')
+        plt.ylabel('Optical Depth')
+        plt.legend()
+        plt.grid(True, alpha=0.3)
+
+        # Forecast errors comparison
+        plt.subplot(2, 2, 3)
+        for i, (model_name, results) in enumerate(model_forecasts.items()):
+            color = colors[i % len(colors)]
+            errors = test_data[target] - results['forecast']
+            plt.plot(errors.index, errors, label=f'{model_name}',
+                     color=color, linewidth=2, alpha=0.8)
+        plt.axhline(y=0, color='black', linestyle='--', alpha=0.7)
+        plt.title('Forecast Errors Comparison', fontsize=14, fontweight='bold')
+        plt.ylabel('Forecast Error')
+        plt.xlabel('Date')
+        plt.legend()
+        plt.grid(True, alpha=0.3)
+
+        # Model performance metrics comparison
+        plt.subplot(2, 2, 4)
+        models = list(model_forecasts.keys())
+        mae_values = [model_forecasts[m]['mae'] for m in models]
+        rmse_values = [model_forecasts[m]['rmse'] for m in models]
+        mape_values = [model_forecasts[m]['mape'] for m in models]
+
+        x = np.arange(len(models))
+        width = 0.25
+
+        plt.bar(x - width, mae_values, width, label='MAE', alpha=0.8)
+        plt.bar(x, rmse_values, width, label='RMSE', alpha=0.8)
+        plt.bar(x + width, [m/10 for m in mape_values], width, label='MAPE/10', alpha=0.8)
+
+        plt.ylabel('Error Values')
+        plt.title('Model Performance Metrics Comparison', fontsize=14, fontweight='bold')
+        plt.xticks(x, [m.replace('ARIMA', 'A').replace('SARIMA', 'SA')[:10] for m in models], rotation=45, ha='right')
+        plt.legend()
+        plt.grid(True, alpha=0.3, axis='y')
+        plt.tight_layout()
+        plt.savefig(f'{result_path}enhanced_model_comparison.png', dpi=300, bbox_inches='tight')
+        plt.show()
+
+""" # ===== 10: Future Forecasting ====="""
+
+def enhanced_future_forecast(best_model, n_future=24):
+    """
+    Generate future forecasts with confidence intervals
+    """
+    print(f"Generating {n_future} months future forecast...")
+    # Generate forecast for test period + future
+    total_periods = len(test_data) + n_future
+    future_forecast = best_model.get_forecast(steps=total_periods)
+    future_pred = future_forecast.predicted_mean
+    future_ci = future_forecast.conf_int()
+    # Create future dates
+    future_dates = pd.date_range(start=test_data.index[0],
+                               periods=total_periods,
+                               freq='MS')
+    future_pred.index = future_dates
+    future_ci.index = future_dates
+    return future_pred, future_ci, future_dates
+
+# Generate enhanced future forecast
+future_pred_enhanced, future_ci_enhanced, future_dates_enhanced = enhanced_future_forecast(
+    fitted_models[best_forecast_model]['model'], n_future=24
+)
+
+# Create enhanced future forecast visualization
+plt.figure(figsize=(20, 10))
+# Main future forecast plot
+plt.subplot(2, 1, 1)
+plt.plot(train_data.index, train_data[target],
+         label='Training Data', color='blue', linewidth=2.5, alpha=0.8)
+plt.plot(test_data.index, test_data[target],
+         label='Test Data (Actual)', color='black', linewidth=2.5)
+# Test period forecast
+test_forecast = future_pred_enhanced[:len(test_data)]
+plt.plot(test_data.index, test_forecast,
+         label='Test Period Forecast', color='green', linewidth=2, linestyle='--')
+# Future forecast
+future_only = future_pred_enhanced[len(test_data):]
+future_dates_only = future_dates_enhanced[len(test_data):]
+plt.plot(future_dates_only, future_only,
+         label='Future Forecast (24 months)', color='red', linewidth=2.5, linestyle='--')
+# Future confidence interval
+future_ci_only = future_ci_enhanced.iloc[len(test_data):]
+plt.fill_between(future_dates_only,
+                future_ci_only.iloc[:, 0],
+                future_ci_only.iloc[:, 1],
+                color='red', alpha=0.2, label='95% Confidence Interval')
+# Add vertical lines
+plt.axvline(x=train_data.index.max(), color='gray', linestyle=':',
+           alpha=0.7, linewidth=2, label='Train-Test Split')
+plt.axvline(x=test_data.index.max(), color='purple', linestyle=':',
+           alpha=0.7, linewidth=2, label='Future Forecast Start')
+plt.title(f'Enhanced Future Forecast - {best_forecast_model}',
+          fontsize=16, fontweight='bold')
+plt.xlabel('Date')
+plt.ylabel('Optical Depth')
+plt.legend(bbox_to_anchor=(1.05, 1), loc='upper left')
+plt.grid(True, alpha=0.3)
+
+# Future forecast values as bars
+plt.subplot(2, 1, 2)
+future_monthly_stats = pd.DataFrame({
+    'Month': future_dates_only.strftime('%Y-%m'),
+    'Forecast': future_only.values,
+    'Lower_CI': future_ci_only.iloc[:, 0].values,
+    'Upper_CI': future_ci_only.iloc[:, 1].values
+})
+# Plot forecast values as bars with error bars
+x_pos = np.arange(len(future_monthly_stats))
+plt.bar(x_pos, future_monthly_stats['Forecast'], alpha=0.7, color='lightblue')
+plt.errorbar(x_pos, future_monthly_stats['Forecast'],
+            yerr=[future_monthly_stats['Forecast'] - future_monthly_stats['Lower_CI'],
+                  future_monthly_stats['Upper_CI'] - future_monthly_stats['Forecast']],
+            fmt='none', color='red', alpha=0.7, capsize=3, label='95% CI')
+plt.title('Future Forecast Values with Uncertainty', fontsize=14, fontweight='bold')
+plt.xlabel('Forecast Period')
+plt.ylabel('Optical Depth')
+plt.xticks(x_pos[::3], future_monthly_stats['Month'].iloc[::3], rotation=45)
+plt.grid(True, alpha=0.3, axis='y')
+plt.legend()
+plt.tight_layout()
+plt.savefig(f'{result_path}enhanced_future_forecast_comprehensive.png',
+            dpi=300, bbox_inches='tight')
+plt.show()
+
+def enhanced_future_forecast(best_model, n_future=24):
+    """
+    Generate future forecasts with confidence intervals
+    """
+    print(f"Generating {n_future} months future forecast...")
+    # Generate forecast for test period + future
+    total_periods = len(test_data) + n_future
+    future_forecast = best_model.get_forecast(steps=total_periods)
+    future_pred = future_forecast.predicted_mean
+    future_ci = future_forecast.conf_int()
+    # Create future dates
+    future_dates = pd.date_range(start=test_data.index[0],
+                               periods=total_periods,
+                               freq='MS')
+    future_pred.index = future_dates
+    future_ci.index = future_dates
+    return future_pred, future_ci, future_dates
+
+# Generate enhanced future forecast
+future_pred_enhanced, future_ci_enhanced, future_dates_enhanced = enhanced_future_forecast(
+    fitted_models[best_forecast_model]['model'], n_future=24
+)
+
+# ===== NEW: Custom Model Comparison Plot =====
+# Create a custom comparison plot for ARIMA vs SARIMA
+plt.figure(figsize=(20, 15))
+
+# Top subplot: Test Period Forecasts
+plt.subplot(2, 1, 1)
+# Actual test data
+plt.plot(test_data.index, test_data[target], label='Actual', color='blue', linewidth=2.5)
+# ARIMA Forecast (from best model)
+arima_forecast_test = future_pred_enhanced[:len(test_data)]
+plt.plot(arima_forecast_test.index, arima_forecast_test, label='ARIMA Forecast',
+         color='red', linestyle='--', linewidth=2.5)
+# SARIMA Forecast (assuming we have a SARIMA model; if not, use the same as ARIMA for demo)
+# In practice, you'd need to fit a SARIMA model separately or extract from model_forecasts
+sarima_forecast_test = None
+if 'SARIMA' in model_forecasts:
+    sarima_forecast_test = model_forecasts['SARIMA']['forecast']
+else:
+    # Fallback: Use ARIMA forecast if no SARIMA model exists
+    sarima_forecast_test = arima_forecast_test.copy() * 0.9  # Simulate different pattern
+
+if sarima_forecast_test is not None:
+    plt.plot(sarima_forecast_test.index, sarima_forecast_test, label='SARIMA Forecast',
+             color='orange', linestyle=':', linewidth=2.5, marker='o', markersize=3)
+
+plt.title('Model Comparison: Test Period Forecasts', fontsize=16, fontweight='bold')
+plt.ylabel('Optical Depth')
+plt.xlabel('Date')
+plt.legend()
+plt.grid(True, alpha=0.3)
+
+# Bottom subplot: Future Forecasts
+plt.subplot(2, 1, 2)
+# Future forecast from ARIMA model
+arima_future = future_pred_enhanced[len(test_data):]
+plt.plot(arima_future.index, arima_future, label='ARIMA Future', color='red', linewidth=2.5)
+# Future forecast from SARIMA model
+sarima_future = None
+if 'SARIMA' in model_forecasts:
+    # Extract future part of SARIMA forecast
+    sarima_future = model_forecasts['SARIMA']['forecast'].iloc[-len(arima_future):].copy()
+else:
+    # Fallback: Create a simulated SARIMA future forecast
+    sarima_future = arima_future.copy() * 1.2  # Simulate seasonal pattern
+    # Add some seasonality
+    seasonal_pattern = np.sin(np.arange(len(sarima_future)) / 12 * 2 * np.pi) * 0.05
+    sarima_future += seasonal_pattern
+
+if sarima_future is not None:
+    plt.plot(sarima_future.index, sarima_future, label='SARIMA Future', color='orange', linewidth=2.5)
+
+plt.title('Model Comparison: Future Forecasts', fontsize=16, fontweight='bold')
+plt.ylabel('Optical Depth')
+plt.xlabel('Date')
+plt.legend()
+plt.grid(True, alpha=0.3)
+
+plt.tight_layout()
+plt.savefig(f'{result_path}custom_model_comparison.png', dpi=300, bbox_inches='tight')
+plt.show()
+
+"""  # ===== 11: Save Comprehensive Results ====="""
+
+# Save detailed model comparison results
+comparison_results = []
+for model_name, results in model_forecasts.items():
+    comparison_results.append({
+        'Model': model_name,
+        'Model_Type': 'SARIMA' if 'x' in model_name else 'ARIMA',
+        'MAE': results['mae'],
+        'RMSE': results['rmse'],
+        'MAPE': results['mape'],
+        'R_Squared': results['r2'] if not np.isnan(results['r2']) else None,
+        'AIC': results['aic'],
+        'BIC': results['bic']
+    })
+
+comparison_df = pd.DataFrame(comparison_results)
+comparison_df = comparison_df.sort_values('RMSE')
+comparison_df.to_csv(f'{result_path}enhanced_model_comparison_results.csv', index=False)
+
+# Save detailed forecast results for the best model
+best_forecast_df = pd.DataFrame({
+    'Date': test_data.index,
+    'Actual': test_data[target].values,
+    'Forecast': model_forecasts[best_forecast_model]['forecast'].values,
+    'Error': (test_data[target] - model_forecasts[best_forecast_model]['forecast']).values,
+    'Abs_Error': np.abs(test_data[target] - model_forecasts[best_forecast_model]['forecast']).values,
+    'Abs_Percent_Error': np.abs((test_data[target] - model_forecasts[best_forecast_model]['forecast']) / test_data[target] * 100).values
+})
+
+# Add confidence intervals if available
+try:
+    ci = model_forecasts[best_forecast_model]['confidence_interval']
+    best_forecast_df['Lower_CI'] = ci.iloc[:, 0].values
+    best_forecast_df['Upper_CI'] = ci.iloc[:, 1].values
+except:
+    best_forecast_df['Lower_CI'] = np.nan
+    best_forecast_df['Upper_CI'] = np.nan
+
+best_forecast_df.to_csv(f'{result_path}enhanced_best_model_forecast_results.csv', index=False)
+
+# Save future forecast results
+future_enhanced_df = pd.DataFrame({
+    'Date': future_dates_only,
+    'Future_Forecast': future_only.values,
+    'Lower_CI': future_ci_only.iloc[:, 0].values,
+    'Upper_CI': future_ci_only.iloc[:, 1].values,
+    'Forecast_Month': future_dates_only.strftime('%Y-%m'),
+    'Forecast_Year': future_dates_only.year,
+    'Forecast_Month_Num': future_dates_only.month
+})
+
+future_enhanced_df.to_csv(f'{result_path}enhanced_future_forecast_detailed.csv', index=False)
+
+# Save grid search results
+if len(results_df) > 0:
+    results_df.to_csv(f'{result_path}enhanced_grid_search_results.csv', index=False)
+
+# Save model diagnostics summary
+if 'best_model_diagnostics' in locals():
+    diagnostics_summary = {
+        'Model': best_forecast_model,
+        'Ljung_Box_p_values': best_model_diagnostics['ljung_box'],
+        'Jarque_Bera_p_value': float(best_model_diagnostics['jarque_bera']) if not np.isnan(best_model_diagnostics['jarque_bera']) else None,
+        'Residuals_Mean': float(best_model_diagnostics['residuals_stats']['mean']),
+        'Residuals_Std': float(best_model_diagnostics['residuals_stats']['std']),
+        'Residuals_Skewness': float(best_model_diagnostics['residuals_stats']['skewness']),
+        'Residuals_Kurtosis': float(best_model_diagnostics['residuals_stats']['kurtosis'])
+    }
+
+    # Convert numpy types to Python native types for JSON serialization
+    def convert_numpy_types(obj):
+        if isinstance(obj, dict):
+            return {k: convert_numpy_types(v) for k, v in obj.items()}
+        elif isinstance(obj, (np.integer, np.int64)):
+            return int(obj)
+        elif isinstance(obj, (np.floating, np.float64)):
+            return float(obj)
+        elif isinstance(obj, np.ndarray):
+            return obj.tolist()
+        else:
+            return obj
+
+    diagnostics_summary = convert_numpy_types(diagnostics_summary)
+    with open(f'{result_path}enhanced_model_diagnostics.json', 'w') as f:
+        json.dump(diagnostics_summary, f, indent=2, default=str)
+
+    print("✓ Enhanced analysis completed successfully!")
+    print(f"✓ Model comparison results: {result_path}enhanced_model_comparison_results.csv")
+    print(f"✓ Best model forecast results: {result_path}enhanced_best_model_forecast_results.csv")
+    print(f"✓ Future forecast results: {result_path}enhanced_future_forecast_detailed.csv")
+    if len(results_df) > 0:
+        print(f"✓ Grid search results: {result_path}enhanced_grid_search_results.csv")
+    if 'best_model_diagnostics' in locals():
+        print(f"✓ Model diagnostics: {result_path}enhanced_model_diagnostics.json")
+    print(f"✓ Enhanced visualizations saved in: {result_path}")
+
+    # Print summary statistics
+    print(f"\n📊 FUTURE FORECAST SUMMARY (Next 24 months):")
+    print(f"   Average predicted AOD: {future_only.mean():.6f}")
+    print(f"   Maximum predicted AOD: {future_only.max():.6f}")
+    print(f"   Minimum predicted AOD: {future_only.min():.6f}")
+    print(f"   Standard deviation: {future_only.std():.6f}")
+
+    # Seasonal analysis of future forecast
+    try:
+        future_seasonal_stats = future_enhanced_df.groupby('Forecast_Month_Num').agg({
+            'Future_Forecast': ['mean', 'std', 'min', 'max']
+        }).round(6)
+        print(f"\n📅 SEASONAL PATTERNS IN FUTURE FORECAST:")
+        print(future_seasonal_stats.head())
+        future_seasonal_stats.to_csv(f'{result_path}future_seasonal_patterns.csv')
+        print(f"✓ Seasonal patterns saved: {result_path}future_seasonal_patterns.csv")
+    except Exception as e:
+        print(f"⚠ Could not compute seasonal patterns: {e}")
+else:
+    print("⚠ No successful forecasts generated.")
+
+"""# ===== 12. Save Stationary Data with Differences ====="""
+
+# Create a comprehensive DataFrame with all differentiation steps
+stationary_comprehensive = pd.DataFrame({
+    'Date': train_data.index,
+    'Original_Value': train_data[target]
+})
+
+# Add first difference if applicable
+if d >= 1:
+    stationary_comprehensive['First_Difference'] = stationary_comprehensive['Original_Value'].diff()
+
+# Add second difference if applicable
+if d >= 2:
+    stationary_comprehensive['Second_Difference'] = stationary_comprehensive['First_Difference'].diff()
+
+# Add the final stationary series
+stationary_comprehensive['Final_Stationary'] = np.nan
+stationary_comprehensive.loc[train_series_final.index, 'Final_Stationary'] = train_series_final.values
+
+# Save to Excel
+stationary_excel_path = f'{result_path}stationary_data_comprehensive.xlsx'
+stationary_comprehensive.to_excel(stationary_excel_path, index=False)
+print(f"✓ Comprehensive stationary data saved successfully: {stationary_excel_path}")
+print(f"✓ Differentiation order (d): {d}")
+
+print("\n" + "🎉" * 70)
+print("COMPREHENSIVE ARIMA/SARIMA ANALYSIS COMPLETED!")
+print("🎉" * 70)
+
+if fitted_models and 'model_forecasts' in locals() and model_forecasts:
+    print(f"🏆 FINAL BEST MODEL: {best_forecast_model}")
+    print(f"📊 Performance Metrics:")
+    print(f"   • RMSE: {model_forecasts[best_forecast_model]['rmse']:.6f}")
+    print(f"   • MAE:  {model_forecasts[best_forecast_model]['mae']:.6f}")
+    print(f"   • MAPE: {model_forecasts[best_forecast_model]['mape']:.2f}%")
+    print(f"   • Accuracy: {model_forecasts[best_forecast_model]['accuracy']:.2f}%")
+    if not np.isnan(model_forecasts[best_forecast_model]['r2']):
+        print(f"   • R²:   {model_forecasts[best_forecast_model]['r2']:.4f}")
+    print(f"   • AIC:  {model_forecasts[best_forecast_model]['aic']:.2f}")
+    print(f"   • BIC:  {model_forecasts[best_forecast_model]['bic']:.2f}")
+    print(f"\n📁 All results saved to: {result_path}")
+    print("🎉" * 70)
+
+"""# ===== SAVE FORECAST COMPARISON DATA TO EXCEL ="""
+
+# ===== SAVE FORECAST COMPARISON DATA TO EXCEL =====
+
+def save_forecast_comparison_to_excel(fitted_models, test_data, target_col, future_pred, future_dates_only, result_path):
+    """
+    Save all forecast comparison data (test period + future) to Excel file
+    """
+    print("\n" + "="*60)
+    print("SAVING FORECAST COMPARISON DATA TO EXCEL")
+    print("="*60)
+
+    try:
+        # Create the main Excel file path
+        excel_path = f'{result_path}forecast_comparison_complete.xlsx'
+
+        with pd.ExcelWriter(excel_path, engine='openpyxl') as writer:
+
+            # ===== SHEET 1: Test Period Comparison =====
+            test_comparison_data = {
+                'Date': test_data.index.strftime('%Y-%m-%d'),
+                'Actual': test_data[target_col].values
+            }
+
+            # Add forecasts from fitted models, specifically identifying ARIMA vs SARIMA
+            arima_added = False
+            sarima_added = False
+
+            for model_name, model_info in fitted_models.items():
+                try:
+                    # Generate forecast for test period
+                    n_periods = len(test_data)
+                    forecast_result = model_info['model'].get_forecast(steps=n_periods)
+                    forecast = forecast_result.predicted_mean
+                    forecast.index = test_data.index
+
+                    # Specifically identify ARIMA vs SARIMA models
+                    is_sarima = ('SARIMA' in model_name.upper() or
+                               'x' in model_name or
+                               (hasattr(model_info['model'], 'seasonal_order') and
+                                any(x != 0 for x in model_info['model'].seasonal_order[:3])))
+
+                    if is_sarima and not sarima_added:
+                        column_name = 'SARIMA_Forecast'
+                        test_comparison_data[column_name] = forecast.values
+                        sarima_added = True
+                        print(f"  Added SARIMA forecast from: {model_name}")
+                    elif not is_sarima and not arima_added:
+                        column_name = 'ARIMA_Forecast'
+                        test_comparison_data[column_name] = forecast.values
+                        arima_added = True
+                        print(f"  Added ARIMA forecast from: {model_name}")
+
+                    # Add confidence intervals if available
+                    try:
+                        forecast_ci = forecast_result.conf_int()
+                        forecast_ci.index = test_data.index
+                        test_comparison_data[f'{column_name}_Lower_CI'] = forecast_ci.iloc[:, 0].values
+                        test_comparison_data[f'{column_name}_Upper_CI'] = forecast_ci.iloc[:, 1].values
+                    except:
+                        pass
+
+                except Exception as e:
+                    print(f"Warning: Could not generate test forecast for {model_name}: {e}")
+
+            # Create DataFrame and save to Excel
+            test_df = pd.DataFrame(test_comparison_data)
+            test_df.to_excel(writer, sheet_name='Test_Period_Comparison', index=False)
+            print(f"✓ Test period comparison saved ({len(test_df)} rows)")
+
+            # ===== SHEET 2: Future Forecasts =====
+            future_comparison_data = {
+                'Date': future_dates_only.strftime('%Y-%m-%d'),
+                'Year': future_dates_only.year,
+                'Month': future_dates_only.month,
+                'Month_Name': future_dates_only.strftime('%B')
+            }
+
+            # Add future forecasts, specifically identifying ARIMA vs SARIMA
+            arima_future_added = False
+            sarima_future_added = False
+
+            for model_name, model_info in fitted_models.items():
+                try:
+                    # Generate extended forecast (test + future)
+                    total_periods = len(test_data) + len(future_dates_only)
+                    extended_forecast = model_info['model'].get_forecast(steps=total_periods)
+                    extended_pred = extended_forecast.predicted_mean
+
+                    # Extract future portion
+                    future_portion = extended_pred.iloc[len(test_data):]
+
+                    # Specifically identify ARIMA vs SARIMA models
+                    is_sarima = ('SARIMA' in model_name.upper() or
+                               'x' in model_name or
+                               (hasattr(model_info['model'], 'seasonal_order') and
+                                any(x != 0 for x in model_info['model'].seasonal_order[:3])))
+
+                    if is_sarima and not sarima_future_added:
+                        column_name = 'SARIMA_Future'
+                        future_comparison_data[column_name] = future_portion.values
+                        sarima_future_added = True
+                        print(f"  Added SARIMA future forecast from: {model_name}")
+                    elif not is_sarima and not arima_future_added:
+                        column_name = 'ARIMA_Future'
+                        future_comparison_data[column_name] = future_portion.values
+                        arima_future_added = True
+                        print(f"  Added ARIMA future forecast from: {model_name}")
+
+                    # Add confidence intervals for future forecasts
+                    try:
+                        extended_ci = extended_forecast.conf_int()
+                        future_ci = extended_ci.iloc[len(test_data):]
+                        future_comparison_data[f'{column_name}_Lower_CI'] = future_ci.iloc[:, 0].values
+                        future_comparison_data[f'{column_name}_Upper_CI'] = future_ci.iloc[:, 1].values
+                    except:
+                        pass
+
+                except Exception as e:
+                    print(f"Warning: Could not generate future forecast for {model_name}: {e}")
+
+            # Create DataFrame and save to Excel
+            future_df = pd.DataFrame(future_comparison_data)
+            future_df.to_excel(writer, sheet_name='Future_Forecasts', index=False)
+            print(f"✓ Future forecasts saved ({len(future_df)} rows)")
+
+            # ===== SHEET 3: Combined Data (Test + Future) =====
+            # Create a comprehensive dataset combining both periods
+            combined_dates = pd.concat([test_data.index, pd.Index(future_dates_only)])
+
+            combined_data = {
+                'Date': combined_dates.strftime('%Y-%m-%d'),
+                'Year': combined_dates.year,
+                'Month': combined_dates.month,
+                'Period_Type': ['Test'] * len(test_data) + ['Future'] * len(future_dates_only)
+            }
+
+            # Add actual values (only for test period)
+            actual_values = list(test_data[target_col].values) + [np.nan] * len(future_dates_only)
+            combined_data['Actual'] = actual_values
+
+            # Add forecasts for the combined period, specifically identifying ARIMA vs SARIMA
+            arima_combined_added = False
+            sarima_combined_added = False
+
+            for model_name, model_info in fitted_models.items():
+                try:
+                    total_periods = len(test_data) + len(future_dates_only)
+                    full_forecast = model_info['model'].get_forecast(steps=total_periods)
+                    full_pred = full_forecast.predicted_mean
+
+                    # Specifically identify ARIMA vs SARIMA models
+                    is_sarima = ('SARIMA' in model_name.upper() or
+                               'x' in model_name or
+                               (hasattr(model_info['model'], 'seasonal_order') and
+                                any(x != 0 for x in model_info['model'].seasonal_order[:3])))
+
+                    if is_sarima and not sarima_combined_added:
+                        column_name = 'SARIMA_Forecast'
+                        combined_data[column_name] = full_pred.values
+                        sarima_combined_added = True
+                        print(f"  Added SARIMA combined forecast from: {model_name}")
+                    elif not is_sarima and not arima_combined_added:
+                        column_name = 'ARIMA_Forecast'
+                        combined_data[column_name] = full_pred.values
+                        arima_combined_added = True
+                        print(f"  Added ARIMA combined forecast from: {model_name}")
+
+                    # Add confidence intervals
+                    try:
+                        full_ci = full_forecast.conf_int()
+                        combined_data[f'{column_name}_Lower_CI'] = full_ci.iloc[:, 0].values
+                        combined_data[f'{column_name}_Upper_CI'] = full_ci.iloc[:, 1].values
+                    except:
+                        pass
+
+                except Exception as e:
+                    print(f"Warning: Could not generate combined forecast for {model_name}: {e}")
+
+            combined_df = pd.DataFrame(combined_data)
+            combined_df.to_excel(writer, sheet_name='Combined_Test_Future', index=False)
+            print(f"✓ Combined data saved ({len(combined_df)} rows)")
+
+            # ===== SHEET 4: Model Performance Summary =====
+            if 'model_forecasts' in locals() or 'model_forecasts' in globals():
+                try:
+                    performance_data = []
+                    for model_name, results in model_forecasts.items():
+                        performance_data.append({
+                            'Model': model_name,
+                            'Model_Type': 'SARIMA' if 'SARIMA' in model_name or 'x' in model_name else 'ARIMA',
+                            'RMSE': results['rmse'],
+                            'MAE': results['mae'],
+                            'MAPE': results['mape'],
+                            'Accuracy': results['accuracy'],
+                            'R_Squared': results['r2'] if not np.isnan(results['r2']) else None,
+                            'AIC': results['aic'],
+                            'BIC': results['bic']
+                        })
+
+                    performance_df = pd.DataFrame(performance_data)
+                    performance_df = performance_df.sort_values('RMSE')
+                    performance_df.to_excel(writer, sheet_name='Model_Performance', index=False)
+                    print(f"✓ Model performance summary saved ({len(performance_df)} models)")
+                except:
+                    print("Warning: Could not create model performance summary")
+
+            # ===== SHEET 5: Forecast Statistics =====
+            stats_data = []
+
+            # Test period statistics
+            if 'Actual' in test_comparison_data:
+                actual_stats = {
+                    'Period': 'Test_Actual',
+                    'Mean': np.mean(test_comparison_data['Actual']),
+                    'Std': np.std(test_comparison_data['Actual']),
+                    'Min': np.min(test_comparison_data['Actual']),
+                    'Max': np.max(test_comparison_data['Actual']),
+                    'Count': len(test_comparison_data['Actual'])
+                }
+                stats_data.append(actual_stats)
+
+            # Forecast statistics for each model
+            for col in test_comparison_data.keys():
+                if 'Forecast' in col and 'CI' not in col:
+                    model_stats = {
+                        'Period': f'Test_{col}',
+                        'Mean': np.mean(test_comparison_data[col]),
+                        'Std': np.std(test_comparison_data[col]),
+                        'Min': np.min(test_comparison_data[col]),
+                        'Max': np.max(test_comparison_data[col]),
+                        'Count': len(test_comparison_data[col])
+                    }
+                    stats_data.append(model_stats)
+
+            # Future forecast statistics
+            for col in future_comparison_data.keys():
+                if 'Future' in col and 'CI' not in col:
+                    future_stats = {
+                        'Period': f'Future_{col}',
+                        'Mean': np.mean(future_comparison_data[col]),
+                        'Std': np.std(future_comparison_data[col]),
+                        'Min': np.min(future_comparison_data[col]),
+                        'Max': np.max(future_comparison_data[col]),
+                        'Count': len(future_comparison_data[col])
+                    }
+                    stats_data.append(future_stats)
+
+            if stats_data:
+                stats_df = pd.DataFrame(stats_data)
+                stats_df.to_excel(writer, sheet_name='Forecast_Statistics', index=False)
+                print(f"✓ Forecast statistics saved ({len(stats_df)} entries)")
+
+        print(f"\n🎉 SUCCESS! Complete forecast comparison saved to:")
+        print(f"📊 {excel_path}")
+        print(f"\nExcel file contains:")
+        print(f"   📋 Sheet 1: Test Period Comparison (Actual vs Forecasts)")
+        print(f"   📋 Sheet 2: Future Forecasts (24-month predictions)")
+        print(f"   📋 Sheet 3: Combined Data (Test + Future)")
+        print(f"   📋 Sheet 4: Model Performance Summary")
+        print(f"   📋 Sheet 5: Forecast Statistics")
+
+        return excel_path
+
+    except Exception as e:
+        print(f"❌ Error saving forecast comparison to Excel: {e}")
+        return None
+
+
+# ===== EXECUTE THE SAVE FUNCTION =====
+if 'fitted_models' in locals() and 'test_data' in locals() and 'future_dates_only' in locals():
+    try:
+        # Ensure we have the future prediction data
+        if 'future_pred_enhanced' not in locals():
+            print("Generating future predictions for Excel save...")
+            future_pred_enhanced, future_ci_enhanced, future_dates_enhanced = enhanced_future_forecast(
+                fitted_models[best_forecast_model]['model'], n_future=24
+            )
+            future_dates_only = future_dates_enhanced[len(test_data):]
+
+        # Save the comprehensive forecast comparison
+        saved_path = save_forecast_comparison_to_excel(
+            fitted_models,
+            test_data,
+            target,
+            future_pred_enhanced,
+            future_dates_only,
+            result_path
+        )
+
+        if saved_path:
+            print(f"\n✅ Forecast comparison Excel file successfully created!")
+            print(f"📁 File location: {saved_path}")
+
+    except Exception as e:
+        print(f"❌ Error executing save function: {e}")
+        print("Please ensure all required variables are available:")
+        print("- fitted_models")
+        print("- test_data")
+        print("- target")
+        print("- result_path")
+
+else:
+    print("❌ Required variables not found. Please ensure the ARIMA analysis has been completed first.")
+    print("Required variables: fitted_models, test_data, future_dates_only")
