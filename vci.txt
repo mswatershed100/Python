@@ -1,5 +1,5 @@
 
-var table = ee.FeatureCollection("projects/dashtpalang/assets/DashtPalang");
+
 // ============================================================
 //   MODIS Vegetation Indices: NDVI | VCI | SAVI
 //   Period : January–December (ALL MONTHS) | Years: 2003–2025
