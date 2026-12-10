@@ -1,0 +1,286 @@
+import numpy as np
+import pandas as pd
+import matplotlib.pyplot as plt
+from sklearn.preprocessing import MinMaxScaler
+from sklearn.metrics import mean_squared_error, mean_absolute_percentage_error, r2_score
+from tensorflow.keras.models import Sequential
+from tensorflow.keras.layers import LSTM, Dense, Dropout
+from tensorflow.keras.optimizers import RMSprop
+import warnings
+import os
+warnings.filterwarnings('ignore')
+
+# Mount Google Drive and set up paths
+from google.colab import drive
+drive.mount('/content/drive')
+
+data_path = "/content/drive/MyDrive/MyPAPERS/Ahmed_aod/Dataset/"
+result_path = "/content/drive/MyDrive/MyPAPERS/Ahmed_aod/Result/"
+
+# Create result directory if it doesn't exist
+os.makedirs(result_path, exist_ok=True)
+
+# Load and preprocess data
+def load_and_preprocess_data(file_path):
+    """
+    Load AOD data from CSV file and preprocess it
+    """
+    print("Loading data from:", file_path)
+    df = pd.read_csv(file_path)
+    
+    print("Original data shape:", df.shape)
+    print("Columns:", df.columns.tolist())
+    print("\nFirst 5 rows:")
+    print(df.head())
+    
+    # Convert Date column to datetime
+    df['Date'] = pd.to_datetime(df['Date'], format='%m/%d/%Y')
+    
+    # Set Date as index
+    df.set_index('Date', inplace=True)
+    
+    # Sort by date to ensure chronological order
+    df.sort_index(inplace=True)
+    
+    print("\nData after preprocessing:")
+    print("Date range:", df.index.min(), "to", df.index.max())
+    print("Total months:", len(df))
+    
+    # Check for missing values
+    missing_values = df['aod'].isnull().sum()
+    print(f"Missing AOD values: {missing_values}")
+    
+    if missing_values > 0:
+        # Forward and backward interpolation for missing values
+        df['aod'] = df['aod'].interpolate(method='linear')
+        df['aod'] = df['aod'].bfill().ffill()
+        print("Missing values filled using interpolation")
+    
+    # Basic statistics
+    print("\nAOD Statistics:")
+    print(df['aod'].describe())
+    
+    return df
+
+# Create sequences for LSTM (modified for monthly data)
+def create_sequences(data, seq_length=12):
+    """
+    Create input-output sequences for LSTM training
+    seq_length: number of previous months to use for prediction (default: 12 months)
+    """
+    X, y = [], []
+    for i in range(seq_length, len(data)):
+        X.append(data[i-seq_length:i])
+        y.append(data[i])
+    return np.array(X), np.array(y)
+
+# Build LSTM model (adapted for smaller dataset)
+def build_lstm_model(input_shape):
+    """
+    Build LSTM model adapted for monthly data with smaller dataset
+    """
+    model = Sequential([
+        # First LSTM layer with reduced units for smaller dataset
+        LSTM(64, return_sequences=True, input_shape=input_shape),
+        Dropout(0.2),
+        
+        # Second LSTM layer
+        LSTM(32, return_sequences=True),
+        Dropout(0.2),
+        
+        # Third LSTM layer
+        LSTM(16, return_sequences=False),
+        Dropout(0.2),
+        
+        # Dense layers
+        Dense(8, activation='relu'),
+        Dense(1)
+    ])
+    
+    # Compile model with RMSprop optimizer and MSE loss
+    model.compile(
+        optimizer=RMSprop(learning_rate=0.001),
+        loss='mse',
+        metrics=['mae']
+    )
+    
+    return model
+
+# Calculate evaluation metrics
+def calculate_metrics(y_true, y_pred):
+    """
+    Calculate MSE, RMSE, MAPE, and R2 metrics
+    """
+    # Handle potential issues with MAPE calculation
+    mask = y_true != 0  # Avoid division by zero
+    
+    mse = mean_squared_error(y_true, y_pred)
+    rmse = np.sqrt(mse)
+    
+    if mask.sum() > 0:
+        mape = mean_absolute_percentage_error(y_true[mask], y_pred[mask]) * 100
+    else:
+        mape = np.inf
+    
+    r2 = r2_score(y_true, y_pred)
+    
+    return {
+        'MSE': mse,
+        'RMSE': rmse,
+        'MAPE': mape,
+        'R2': r2
+    }
+
+# Main execution
+def main():
+    # Load data
+    file_name = "AOD.csv"
+    file_path = os.path.join(data_path, file_name)
+    
+    df = load_and_preprocess_data(file_path)
+    
+    # Extract target variable
+    target = 'aod'  # As specified by user
+    aod_data = df[target].values
+    
+    # Scale the data
+    scaler = MinMaxScaler(feature_range=(0, 1))
+    scaled_data = scaler.fit_transform(aod_data.reshape(-1, 1))
+    
+    # Create sequences (using 12 months as lookback for monthly data)
+    sequence_length = 12  # Use 12 months of historical data
+    
+    # Check if we have enough data for the sequence length
+    if len(scaled_data) <= sequence_length:
+        print(f"Warning: Dataset too small for sequence length {sequence_length}")
+        sequence_length = max(3, len(scaled_data) // 4)  # Use smaller sequence
+        print(f"Using sequence length: {sequence_length}")
+    
+    X, y = create_sequences(scaled_data.flatten(), sequence_length)
+    
+    print(f"Sequence shape: X={X.shape}, y={y.shape}")
+    
+    if len(X) == 0:
+        print("Error: Not enough data to create sequences")
+        return None, None, None
+    
+    # Split data (80% train, 20% test)
+    split_index = max(1, int(0.8 * len(X)))
+    X_train, X_test = X[:split_index], X[split_index:]
+    y_train, y_test = y[:split_index], y[split_index:]
+    
+    # Reshape for LSTM input
+    X_train = X_train.reshape(X_train.shape[0], X_train.shape[1], 1)
+    X_test = X_test.reshape(X_test.shape[0], X_test.shape[1], 1)
+    
+    print(f"Training set: {X_train.shape}, Test set: {X_test.shape}")
+    
+    if len(X_train) == 0 or len(X_test) == 0:
+        print("Error: Insufficient data for train-test split")
+        return None, None, None
+    
+    # Build and train model
+    print("Building LSTM model...")
+    model = build_lstm_model((sequence_length, 1))
+    
+    print("Model Summary:")
+    model.summary()
+    
+    print("Training model...")
+    # Adjust epochs and batch size for small dataset
+    epochs = min(150, max(50, len(X_train) * 2))  # Adaptive epochs
+    batch_size = min(10, max(1, len(X_train) // 4))  # Adaptive batch size
+    
+    print(f"Training with {epochs} epochs and batch size {batch_size}")
+    
+    history = model.fit(
+        X_train, y_train,
+        epochs=epochs,
+        batch_size=batch_size,
+        validation_data=(X_test, y_test) if len(X_test) > 0 else None,
+        verbose=1,
+        shuffle=False
+    )
+    
+    # Make predictions
+    print("Making predictions...")
+    train_pred = model.predict(X_train)
+    test_pred = model.predict(X_test) if len(X_test) > 0 else np.array([])
+    
+    # Inverse transform predictions and actual values
+    train_pred = scaler.inverse_transform(train_pred)
+    y_train_actual = scaler.inverse_transform(y_train.reshape(-1, 1))
+    
+    if len(test_pred) > 0:
+        test_pred = scaler.inverse_transform(test_pred)
+        y_test_actual = scaler.inverse_transform(y_test.reshape(-1, 1))
+    else:
+        test_pred = np.array([])
+        y_test_actual = np.array([])
+    
+    # Calculate metrics
+    train_metrics = calculate_metrics(y_train_actual.flatten(), train_pred.flatten())
+    
+    if len(test_pred) > 0:
+        test_metrics = calculate_metrics(y_test_actual.flatten(), test_pred.flatten())
+    else:
+        test_metrics = {'MSE': 0, 'RMSE': 0, 'MAPE': 0, 'R2': 0}
+    
+    print(f"\nLSTM Model Performance:")
+    print("="*50)
+    print("Training Metrics:")
+    for metric, value in train_metrics.items():
+        print(f"  {metric}: {value:.6f}")
+    
+    if len(test_pred) > 0:
+        print("\nTest Metrics:")
+        for metric, value in test_metrics.items():
+            print(f"  {metric}: {value:.6f}")
+    
+    # Create visualizations
+    plt.figure(figsize=(20, 15))
+    
+    # Plot 1: Original time series
+    plt.subplot(3, 3, 1)
+    plt.plot(df.index, df[target], label='Original AOD Data', color='blue', marker='o')
+    plt.title('Original AOD Time Series')
+    plt.xlabel('Date')
+    plt.ylabel('AOD')
+    plt.legend()
+    plt.grid(True, alpha=0.3)
+    plt.xticks(rotation=45)
+    
+    # Plot 2: Training history
+    plt.subplot(3, 3, 2)
+    plt.plot(history.history['loss'], label='Training Loss')
+    if 'val_loss' in history.history:
+        plt.plot(history.history['val_loss'], label='Validation Loss')
+    plt.title('Model Training History')
+    plt.xlabel('Epochs')
+    plt.ylabel('Loss (MSE)')
+    plt.legend()
+    plt.grid(True, alpha=0.3)
+    
+    # Plot 3: Training predictions vs actual
+    plt.subplot(3, 3, 3)
+    train_dates = df.index[sequence_length:sequence_length + len(train_pred)]
+    plt.plot(train_dates, y_train_actual.flatten(), label='Actual AOD', color='blue', marker='o')
+    plt.plot(train_dates, train_pred.flatten(), label='Predicted AOD', color='red', marker='s')
+    plt.title('Training Set: Predictions vs Actual')
+    plt.xlabel('Date')
+    plt.ylabel('AOD')
+    plt.legend()
+    plt.grid(True, alpha=0.3)
+    plt.xticks(rotation=45)
+    
+    # Plot 4: Test predictions vs actual (if available)
+    if len(test_pred) > 0:
+        plt.subplot(3, 3, 4)
+        test_dates = df.index[sequence_length + len(train_pred):sequence_length + len(train_pred) + len(test_pred)]
+        plt.plot(test_dates, y_test_actual.flatten(), label='Actual AOD', color='blue', marker='o')
+        plt.plot(test_dates, test_pred.flatten(), label='Predicted AOD', color='red', marker='s')
+        plt.title('Test Set: Predictions vs Actual')
+        plt.xlabel('Date')
+        plt.ylabel('AOD')
+        plt.legend()
+        plt.grid()
